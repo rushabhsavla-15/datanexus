@@ -53,6 +53,10 @@ def make_source_item_id(slug: str, rel_path: str) -> str:
 
 
 @register_connector(SourceType.KAGGLE)
+class KaggleDatasetUnavailable(FatalConnectorError):
+    """Kaggle returned a permanent not-found response for one dataset."""
+
+
 class KaggleConnector:
     def __init__(self, min_resolution: tuple[int, int] = (64, 64)):
         self.min_w, self.min_h = min_resolution
@@ -561,12 +565,17 @@ class KaggleConnector:
 
     @staticmethod
     def _classify_error(e: Exception, slug: str) -> Exception:
+        response = getattr(e, "response", None)
+        status = getattr(response, "status_code", None) or getattr(e, "status", None)
         msg = str(e).lower()
-        if "403" in msg or "401" in msg:
+        if status == 404 or (status is None and ("404" in msg or "not found" in msg)):
+            return KaggleDatasetUnavailable(
+                f"Kaggle dataset '{slug}' unavailable (404). It may have been removed, renamed, "
+                "or restricted for this account. Skipping this dataset for this run."
+            )
+        if status in (401, 403) or (status is None and ("403" in msg or "401" in msg)):
             return FatalConnectorError(
                 f"Kaggle dataset '{slug}' requires accepting dataset rules on kaggle.com "
                 f"before API access is allowed (403/401 from Kaggle API): {e}"
             )
-        if "404" in msg or "not found" in msg:
-            return FatalConnectorError(f"Kaggle dataset '{slug}' not found (404): {e}")
         return TransientConnectorError(f"Kaggle download failed for '{slug}': {e}")

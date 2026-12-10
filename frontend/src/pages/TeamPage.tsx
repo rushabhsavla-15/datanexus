@@ -21,6 +21,7 @@ import {
   DeviceRecord,
 } from '@/api/annotation'
 import { useAuth } from '@/lib/auth'
+import { apiErrorMessage } from '@/lib/apiErrorMessage'
 import { toast } from 'sonner'
 import { UserPlusIcon, PowerIcon, Trash2Icon, LaptopIcon, UsersIcon, ShieldCheckIcon, RefreshCwIcon, DownloadIcon, TerminalIcon, CheckCircle2Icon } from 'lucide-react'
 
@@ -36,8 +37,10 @@ export function TeamPage() {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const passwordTooShort = password.length > 0 && Array.from(password).length < 6
   const [role, setRole] = useState('ANNOTATOR')
   const [submitting, setSubmitting] = useState(false)
+  const [createError, setCreateError] = useState<{ message: string; field?: 'username' | 'password' } | null>(null)
 
   const [deleteTarget, setDeleteTarget] = useState<UserRecord | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -86,9 +89,20 @@ export function TeamPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
+    const trimmedUsername = username.trim()
+    const usernameLength = Array.from(trimmedUsername).length
+    if (usernameLength < 2 || usernameLength > 64) {
+      setCreateError({ field: 'username', message: 'Enter a username with 2 to 64 characters.' })
+      return
+    }
+    if (Array.from(password).length < 6) {
+      setCreateError({ field: 'password', message: 'Use at least 6 characters for the password.' })
+      return
+    }
+    setCreateError(null)
     setSubmitting(true)
     try {
-      const created = await createUser({ username: username.trim(), password, role })
+      const created = await createUser({ username: trimmedUsername, password, role })
       setDialogOpen(false)
       setUsername('')
       setPassword('')
@@ -96,7 +110,7 @@ export function TeamPage() {
       toast.success(`User "${created.username}" created (${created.role})`)
       await loadUsersData()
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to create user')
+      setCreateError({ message: apiErrorMessage(err, 'Failed to create user') })
     } finally {
       setSubmitting(false)
     }
@@ -494,18 +508,21 @@ WORKSPACE_DIR=./work_data`}
       </div>
 
       {/* Add User Dialog */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); setCreateError(null) }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Add New Team Member</DialogTitle>
           </DialogHeader>
-          <form onSubmit={handleCreate} className="space-y-4">
+          <form onSubmit={handleCreate} className="space-y-4" noValidate>
             <div className="space-y-2">
               <Label htmlFor="username">Username</Label>
               <Input
                 id="username"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => { setUsername(e.target.value); setCreateError(null) }}
+                autoComplete="off"
+                aria-invalid={createError?.field === 'username'}
+                aria-describedby={createError?.field === 'username' ? 'create-member-error' : undefined}
                 placeholder="e.g. john_doe"
                 required
               />
@@ -516,9 +533,19 @@ WORKSPACE_DIR=./work_data`}
                 id="password"
                 type="password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => { setPassword(e.target.value); setCreateError(null) }}
+                autoComplete="new-password"
+                aria-invalid={passwordTooShort || createError?.field === 'password'}
+                aria-describedby={createError?.field === 'password' ? 'create-member-error' : 'team-password-hint'}
                 required
               />
+              <p
+                id="team-password-hint"
+                aria-live="polite"
+                className={passwordTooShort ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}
+              >
+                Password must be at least 6 characters.
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="role">Role</Label>
@@ -534,8 +561,9 @@ WORKSPACE_DIR=./work_data`}
                 </SelectContent>
               </Select>
             </div>
+            {createError && <p id="create-member-error" role="alert" className="text-sm text-destructive">{createError.message}</p>}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
+              <Button type="button" variant="outline" onClick={() => { setDialogOpen(false); setCreateError(null) }}>
                 Cancel
               </Button>
               <Button type="submit" disabled={submitting}>

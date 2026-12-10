@@ -27,6 +27,7 @@ celery_app = Celery(
         "app.curation.tasks.export_tasks",
         "app.curation.tasks.nas_tasks",
         "app.curation.tasks.batch_orchestration",
+        "app.reporting.tasks",
     ],
 )
 
@@ -42,6 +43,7 @@ celery_app.conf.update(
     task_soft_time_limit=settings.celery_task_soft_time_limit_s,
     task_time_limit=settings.celery_task_time_limit_s,
     task_routes={
+        "app.reporting.*": {"queue": "reporting"},
         "app.curation.tasks.discovery_tasks.*": {"queue": "discovery"},
         "app.tasks.discovery_tasks.*": {"queue": "discovery"},
         "app.curation.tasks.ingest_tasks.*": {"queue": "download"},
@@ -62,6 +64,7 @@ celery_app.conf.update(
         "app.tasks.nas_tasks.*": {"queue": "standardize"},
     },
     beat_schedule={
+        "daily-annotation-report": {"task": "app.reporting.schedule", "schedule": 300.0},
         "watchdog-scan": {
             "task": "app.tasks.orchestration_tasks.watchdog_scan",
             "schedule": 60.0,

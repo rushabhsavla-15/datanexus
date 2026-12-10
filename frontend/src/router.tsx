@@ -20,6 +20,7 @@ import { ProjectDetailPage } from '@/pages/projects/ProjectDetailPage'
 import { TeamPage } from '@/pages/TeamPage'
 import { ActivityPage } from '@/pages/ActivityPage'
 import { SettingsPage } from '@/pages/SettingsPage'
+import { ReportsPage } from '@/pages/ReportsPage'
 
 export const router = createBrowserRouter([
   {
@@ -38,6 +39,7 @@ export const router = createBrowserRouter([
       { path: 'projects/:projectId', element: <ProjectDetailPage /> },
       { path: 'team', element: <TeamPage /> },
       { path: 'activity', element: <ActivityPage /> },
+      { path: 'reports', element: <ReportsPage /> },
       { path: 'settings', element: <SettingsPage /> },
 
       // Legacy direct routes and backwards-compatible fallbacks

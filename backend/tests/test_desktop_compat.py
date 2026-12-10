@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 # Add local-app to sys.path so we can import the exact desktop ApiClient
@@ -28,24 +29,21 @@ from app.core.security import hash_password
 from app.auth.models import User, Device
 from app.annotation.models import Dataset, DatasetFile, Assignment, AssignmentItem
 from app.main import app
-
-TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+psycopg://postgres:postgres@localhost:5436/unified_platform",
-)
-engine = create_engine(TEST_DB_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+from app.db.session import get_db
 
 SERVER_PORT = 8998
 SERVER_BASE_URL = f"http://127.0.0.1:{SERVER_PORT}"
 
 
 @pytest.fixture(scope="session", autouse=True)
-def run_test_server():
+def run_test_server(test_session_factory):
     """Spins up an in-process Uvicorn server running app.main:app."""
-    # Ensure app uses our test DB
-    os.environ["DATABASE_URL"] = TEST_DB_URL
-    os.environ["REDIS_URL"] = os.environ.get("REDIS_URL", "redis://localhost:6378/0")
+    def get_test_db():
+        with test_session_factory() as db:
+            yield db
+
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = get_test_db
 
     config = uvicorn.Config(app, host="127.0.0.1", port=SERVER_PORT, log_level="warning")
     server = uvicorn.Server(config)
@@ -63,13 +61,36 @@ def run_test_server():
         except Exception:
             time.sleep(0.1)
             retries -= 1
-    yield server
+    try:
+        yield server
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        if previous_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous_override
 
 
 @pytest.fixture(scope="session")
-def seeded_data(run_test_server):
+def test_session_factory():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to a dedicated database named test_*")
+    database = make_url(url).database
+    if not database or not database.startswith("test_"):
+        pytest.fail("Desktop compatibility tests require a dedicated database named test_*")
+    engine = create_engine(url, pool_pre_ping=True)
+    try:
+        yield sessionmaker(bind=engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def seeded_data(run_test_server, test_session_factory):
     """Seeds test records for annotator desktop workflows."""
-    with SessionLocal() as db:
+    with test_session_factory() as db:
         # 1. Clean previous test artifacts
         from app.annotation.models import AuditEvent, ActiveImageClaim, AnnotationSubmission, BackgroundDeclaration
         db.query(AnnotationSubmission).delete()

@@ -237,6 +237,8 @@ def get_assignment_manifest(
     ]
 
     return AssignmentManifest(
+        project_id=assignment.dataset.project_id,
+        annotator_id=assignment.annotator_id,
         assignment_id=assignment.id,
         catalog_version=assignment.catalog_version,
         lease_generation=assignment.lease_generation,

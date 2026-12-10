@@ -228,6 +228,7 @@ export function ProjectDetailPage() {
 
   // AI Configuration State
   const [sam3Confidence, setSam3Confidence] = useState(0.5)
+  const [sam3NmsIou, setSam3NmsIou] = useState(0.5)
   const [sam3MaskThreshold, setSam3MaskThreshold] = useState(0.5)
   const [sam3MaskFineness, setSam3MaskFineness] = useState(0.001)
   const [dedupEnabled, setDedupEnabled] = useState(true)
@@ -299,6 +300,7 @@ export function ProjectDetailPage() {
 
         const ai = projData.ai_config || {}
         setSam3Confidence(ai.sam3?.confidence_threshold ?? 0.5)
+        setSam3NmsIou(ai.sam3?.nms_iou_threshold ?? 0.5)
         setSam3MaskThreshold(ai.sam3?.mask_threshold ?? 0.5)
         setSam3MaskFineness(ai.sam3?.mask_fineness ?? 0.001)
         setDedupEnabled(ai.dedup?.enabled ?? true)
@@ -529,6 +531,7 @@ export function ProjectDetailPage() {
         sam3: {
           enabled: true,
           confidence_threshold: sam3Confidence,
+          nms_iou_threshold: sam3NmsIou,
           mask_threshold: sam3MaskThreshold,
           mask_fineness: sam3MaskFineness,
         },
@@ -1373,6 +1376,19 @@ export function ProjectDetailPage() {
                     />
                     <p className="text-[11px] text-muted-foreground">
                       Minimum model score required to accept candidate concept proposals.
+                    </p>
+                  </div>
+
+                  <div className="space-y-1 pt-2">
+                    <div className="flex justify-between">
+                      <Label htmlFor="sam3-nms-iou" className="text-xs">Duplicate Suppression (NMS IoU)</Label>
+                      <span className="font-mono font-bold">{sam3NmsIou === 0 ? 'Off' : sam3NmsIou.toFixed(2)}</span>
+                    </div>
+                    <Input id="sam3-nms-iou" type="range" min="0" max="1" step="0.05"
+                      value={sam3NmsIou} onChange={(e) => setSam3NmsIou(Number(e.target.value))} />
+                    <p className="text-[11px] text-muted-foreground">
+                      Keeps the highest-scoring annotation when shapes of the same class overlap.
+                      Lower thresholds remove more duplicates. Set to zero to disable.
                     </p>
                   </div>
 

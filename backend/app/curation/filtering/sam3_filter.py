@@ -254,6 +254,7 @@ class Sam3Verifier:
         need_boxes: bool = True,
         min_score: float = 0.0,
         mask_threshold: float = 0.5,
+        return_mask_probabilities: bool = False,
     ) -> dict[str, Any]:
         """Runs SAM 3 inference for a single concept prompt.
 
@@ -266,7 +267,7 @@ class Sam3Verifier:
         Returns dict containing:
           - scores: 1D numpy array of float confidence scores
           - boxes: bounding boxes in [x0, y0, x1, y1] format (or None)
-          - masks: boolean segmentation masks (or None)
+          - masks: boolean masks by default, or pixel probabilities on request
           - max_score: float maximum score or 0.0
         """
         import torch
@@ -346,7 +347,7 @@ class Sam3Verifier:
                                 mode="bilinear",
                                 align_corners=False,
                             ).sigmoid()
-                            masks_t = out_masks > m_thresh
+                            masks_t = out_masks if return_mask_probabilities else out_masks > m_thresh
                         else:
                             masks_t = out_masks.bool()
             else:
@@ -354,6 +355,9 @@ class Sam3Verifier:
                 scores_t = output.get("scores")
                 boxes_t = output.get("boxes") if need_boxes else None
                 masks_t = output.get("masks") if need_masks else None
+                if need_masks and return_mask_probabilities and output.get("masks_logits") is not None:
+                    # The bundled processor stores post-sigmoid values under this key.
+                    masks_t = output["masks_logits"]
                 if min_score > 0.0 and scores_t is not None and len(scores_t) > 0:
                     keep_fb = scores_t >= min_score
                     scores_t = scores_t[keep_fb]

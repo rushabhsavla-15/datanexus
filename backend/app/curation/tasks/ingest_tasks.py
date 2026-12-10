@@ -22,7 +22,7 @@ from pathlib import Path
 from app.curation.connectors.base import RawAssetDraft, SourceItem
 from app.curation.connectors.coco_connector import CocoConnector
 from app.curation.connectors.davis_connector import DavisConnector
-from app.curation.connectors.kaggle_connector import KaggleConnector
+from app.curation.connectors.kaggle_connector import KaggleConnector, KaggleDatasetUnavailable
 from app.curation.connectors.kitti_connector import KittiConnector
 from app.curation.connectors.nuimages_connector import NuImagesConnector
 from app.curation.connectors.open_images_connector import OpenImagesConnector
@@ -120,6 +120,10 @@ def _run_item_download(
         if task is None:
             unbind_context()
             return {"error": "job_source_task not found"}
+
+        if source_type == SourceType.KAGGLE and checkpoint_key in (task.checkpoint or {}).get("_completed_items", []):
+            unbind_context()
+            return {"item": checkpoint_key, "accepted": 0, "rejected": 0}
 
         checkpoint = (task.checkpoint or {}).get(checkpoint_key, {})
         task_repo.set_status(task_uuid, JobSourceTaskStatus.DOWNLOADING)
@@ -232,6 +236,7 @@ def _run_item_download(
         from app.handoff.auto_annotate import (
             _resolve_taxonomy_labels,
             _resolve_label_prompts,
+            resolve_annotation_nms_iou,
             resolve_auto_annotate_thresholds,
         )
         single_pass_task_type = str(
@@ -241,7 +246,10 @@ def _run_item_download(
         ).upper().strip()
         single_pass_labels = _resolve_taxonomy_labels(proj_obj, task.job)
         single_pass_prompts = _resolve_label_prompts(proj_obj, task.job, single_pass_labels)
-        _, single_pass_mask_thresh, single_pass_mask_fineness = resolve_auto_annotate_thresholds(job_config, proj_ai)
+        nms_iou = resolve_annotation_nms_iou(job_config, proj_ai)
+        annotation_confidence, single_pass_mask_thresh, single_pass_mask_fineness = resolve_auto_annotate_thresholds(
+            job_config, proj_ai, default_conf=relevance_thresh,
+        )
         single_pass_ann_dir = get_settings().work_root / "_shared_cache" / "sam3_annotations" / str(job_uuid)
 
         accepted = downloaded = rejected = sam3_submissions = 0
@@ -296,6 +304,8 @@ def _run_item_download(
                             label_prompts=single_pass_prompts,
                             mask_threshold=single_pass_mask_thresh,
                             mask_fineness=single_pass_mask_fineness,
+                            annotation_confidence_threshold=annotation_confidence,
+                            nms_iou_threshold=nms_iou,
                             annotation_out_dir=single_pass_ann_dir,
                             extra_flags=video_extra_flags or None,
                         )
@@ -378,6 +388,22 @@ def _run_item_download(
             logger.info(f"Job {job_id} stopped mid-item ({checkpoint_key})")
             unbind_context()
             return {"item": checkpoint_key, "accepted": accepted, "rejected": rejected, "stopped": True}
+        except KaggleDatasetUnavailable as exc:
+            with session_scope() as err_db:
+                err_repo = JobSourceTaskRepository(err_db)
+                source = err_repo.get(task_uuid, for_update=True)
+                if source:
+                    checkpoint = dict(source.checkpoint or {})
+                    completed = set(checkpoint.get("_completed_items", []))
+                    if checkpoint_key not in completed:
+                        completed.add(checkpoint_key)
+                        checkpoint["_completed_items"] = sorted(completed)
+                        err_repo.increment_counts(task_uuid, errors=1)
+                        err_repo.heartbeat(task_uuid, checkpoint=checkpoint)
+                        source.error_message = str(exc)
+            logger.warning("%s", exc)
+            unbind_context()
+            return {"item": checkpoint_key, "accepted": accepted, "rejected": rejected, "error": str(exc)}
         except FatalConnectorError as e:
             err_str = str(e)
             if "Candidate admission failed" in err_str or "INACTIVE" in err_str or "Candidate window" in err_str or "JobStopped" in err_str:

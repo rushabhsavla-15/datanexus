@@ -4,6 +4,7 @@ import {
   FolderKanbanIcon,
   UsersIcon,
   ActivityIcon,
+  BarChart3Icon,
   SettingsIcon,
   PlusIcon,
   LogOutIcon,
@@ -43,6 +44,12 @@ export function Sidebar() {
       label: 'Activity',
       to: '/activity',
       icon: ActivityIcon,
+      end: false,
+    },
+    {
+      label: 'Reports & Analytics',
+      to: '/reports',
+      icon: BarChart3Icon,
       end: false,
     },
     {

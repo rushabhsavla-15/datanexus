@@ -13,6 +13,7 @@ from typing import Any
 
 from PIL import Image
 
+from app.curation.services.threshold_utils import DEFAULT_NMS_IOU
 from app.core.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,8 @@ def evaluate_transient_candidate_and_annotate(
     label_prompts: dict[str, list[str]] | None = None,
     mask_threshold: float = 0.50,
     mask_fineness: float = 0.001,
+    annotation_confidence_threshold: float | None = None,
+    nms_iou_threshold: float = DEFAULT_NMS_IOU,
     annotation_out_dir: Path | str | None = None,
     extra_flags: dict[str, Any] | None = None,
 ) -> tuple[str, float | None, str | None]:
@@ -145,6 +148,8 @@ def evaluate_transient_candidate_and_annotate(
             "label_prompts": label_prompts,
             "mask_threshold": mask_threshold,
             "mask_fineness": mask_fineness,
+            "nms_iou_threshold": nms_iou_threshold,
+            "annotation_confidence_threshold": annotation_confidence_threshold,
             "annotation_out_dir": out_dir_str,
             "extra_flags": extra_flags,
         }

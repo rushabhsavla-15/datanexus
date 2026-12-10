@@ -1,3 +1,4 @@
+import { rectangleBounds } from '@/lib/annotationGeometry'
 import { useState, useEffect, useCallback } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { Topbar } from '@/components/layout/Topbar'
@@ -465,18 +466,17 @@ export function AssignmentDetailPage() {
                           const labelText = shp.score !== undefined
                             ? `${shp.label || 'object'} (${Number(shp.score).toFixed(2)})`
                             : (shp.label || 'object')
-                          if (st === 'rectangle' && pts.length >= 2) {
-                            const x = Math.min(pts[0][0], pts[1][0])
-                            const y = Math.min(pts[0][1], pts[1][1])
-                            const w = Math.abs(pts[1][0] - pts[0][0])
-                            const h = Math.abs(pts[1][1] - pts[0][1])
+                          if (st === 'rectangle') {
+                            const bounds = rectangleBounds(pts)
+                            if (!bounds) return null
+                            const { x, y, width, height } = bounds
                             return (
                               <g key={idx}>
                                 <rect
                                   x={x}
                                   y={y}
-                                  width={w}
-                                  height={h}
+                                  width={width}
+                                  height={height}
                                   fill="rgba(16, 185, 129, 0.15)"
                                   stroke="#10b981"
                                   strokeWidth="2.5"

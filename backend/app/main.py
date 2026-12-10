@@ -32,6 +32,8 @@ from app.curation.api.router import router as curation_router
 from app.curation.api.ws.job_progress_ws import router as ws_router
 from app.annotation.api import router as annotation_router
 from app.compat.router import router as compat_router
+from app.reporting.router import router as reporting_router
+from app.annotation_activity.router import router as annotation_activity_router
 
 configure_logging()
 logger = logging.getLogger("unified_backend")
@@ -104,6 +106,8 @@ app.include_router(curation_router)
 app.include_router(annotation_router)
 app.include_router(handoff_router)
 app.include_router(compat_router)
+app.include_router(reporting_router)
+app.include_router(annotation_activity_router)
 app.include_router(ws_router)
 
 

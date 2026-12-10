@@ -130,3 +130,18 @@ def resolve_auto_annotate_thresholds(
             pass
 
     return conf_threshold, mask_threshold, mask_fineness
+
+
+DEFAULT_NMS_IOU = 0.5
+
+
+def resolve_annotation_nms_iou(job_config, project_ai_config=None) -> float:
+    """Use the current project setting, falling back to the job's saved settings."""
+    job_ai = job_config.get("ai_config") if isinstance(job_config, dict) else None
+    for ai in (project_ai_config, job_ai):
+        sam3 = ai.get("sam3") if isinstance(ai, dict) else None
+        if isinstance(sam3, dict):
+            setting = normalize_threshold(sam3.get("nms_iou_threshold"))
+            if setting is not None:
+                return setting
+    return DEFAULT_NMS_IOU

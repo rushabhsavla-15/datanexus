@@ -88,6 +88,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.curation.services.threshold_utils import DEFAULT_NMS_IOU
 from app.curation.db.models.asset import Asset
 from app.curation.db.repositories.asset_repository import AssetRepository
 from app.curation.db.repositories.job_repository import JobRepository
@@ -268,6 +269,8 @@ def evaluate_transient_candidate_task(
     mask_fineness: float = 0.001,
     annotation_out_dir: str | None = None,
     extra_flags: dict | None = None,
+    annotation_confidence_threshold: float | None = None,
+    nms_iou_threshold: float = DEFAULT_NMS_IOU,
 ):
     """Evaluates a single transient candidate image using SAM 3.1 on GPU.
 
@@ -296,9 +299,10 @@ def evaluate_transient_candidate_task(
                 task_type=task_type,
                 taxonomy_labels=labels,
                 label_prompts=prompts,
-                conf_threshold=threshold,
+                conf_threshold=threshold if annotation_confidence_threshold is None else annotation_confidence_threshold,
                 mask_threshold=mask_threshold,
                 mask_fineness=mask_fineness,
+                nms_iou_threshold=nms_iou_threshold,
                 output_json_path=out_json_path,
                 relative_image_path=f"../images/{Path(image_path).name}",
                 extra_flags=extra_flags,

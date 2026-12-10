@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -198,6 +199,8 @@ class AssignmentManifestItem(BaseModel):
 
 
 class AssignmentManifest(BaseModel):
+    project_id: UUID | None = None
+    annotator_id: int | None = None
     assignment_id: int
     catalog_version: str
     lease_generation: int

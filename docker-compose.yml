@@ -53,8 +53,8 @@ services:
              uv run --no-sync python -m app.cli create-admin --username admin --password AdminSecret123! || true &&
              exec uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port 8000"
     environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/unified_platform
-      REDIS_URL: redis://redis:6378/0
+      DATABASE_URL: &platform_database_url postgresql+psycopg://postgres:postgres@db:5432/unified_platform
+      REDIS_URL: &platform_redis_url redis://redis:6378/0
       CELERY_BROKER_URL: redis://redis:6378/0
       CELERY_RESULT_BACKEND: redis://redis:6378/0
       APP_SECRET_KEY: ${APP_SECRET_KEY:-unified-vision-platform-production-key-928471}
@@ -189,6 +189,25 @@ services:
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - unified_net
+
+  worker-reporting:
+    image: unified_platform-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: uv run --no-sync celery -A app.workers.celery_app worker -Q reporting -c 1 -l info
+    environment:
+      DATABASE_URL: *platform_database_url
+      REDIS_URL: *platform_redis_url
+      DB_POOL_SIZE: 2
+      DB_MAX_OVERFLOW: 0
+    volumes:
+      - ./backend/app:/app/app
     depends_on:
       api:
         condition: service_healthy

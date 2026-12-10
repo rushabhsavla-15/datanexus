@@ -24,8 +24,8 @@ class JobSourceTaskRepository:
         self.db.flush()
         return task
 
-    def get(self, task_id: uuid.UUID) -> JobSourceTask | None:
-        return self.db.get(JobSourceTask, task_id)
+    def get(self, task_id: uuid.UUID, *, for_update: bool = False) -> JobSourceTask | None:
+        return self.db.get(JobSourceTask, task_id, with_for_update=for_update or None)
 
     def get_for_job_and_source(
         self, job_id: uuid.UUID, source_type: SourceType | str

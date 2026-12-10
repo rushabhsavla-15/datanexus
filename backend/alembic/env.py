@@ -17,6 +17,8 @@ import app.annotation.models  # noqa: F401
 import app.curation.db.models  # noqa: F401
 import app.handoff.models  # noqa: F401
 import app.project.models  # noqa: F401
+import app.reporting.models  # noqa: F401
+import app.annotation_activity.models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

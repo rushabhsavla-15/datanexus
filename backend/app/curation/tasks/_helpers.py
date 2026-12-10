@@ -174,7 +174,7 @@ def build_on_progress(
                             prog_job_repo.increment_counts(job_id, **pending_job)
 
                         if pending_checkpoint is not None:
-                            task = prog_task_repo.get(job_source_task_id)
+                            task = prog_task_repo.get(job_source_task_id, for_update=True)
                             merged = dict(task.checkpoint or {}) if task else {}
                             for cp_k, cp_v in pending_checkpoint.items():
                                 if isinstance(cp_v, dict) and isinstance(merged.get(cp_k), dict):

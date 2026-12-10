@@ -54,7 +54,7 @@ def on_source_finished(self, results, job_id: str, job_source_task_id: str):
 
     with session_scope() as db:
         task_repo = JobSourceTaskRepository(db)
-        task = task_repo.get(task_uuid)
+        task = task_repo.get(task_uuid, for_update=True)
         if task is None:
             clear_job_context()
             return
@@ -118,8 +118,8 @@ def on_source_finished(self, results, job_id: str, job_source_task_id: str):
         elif has_remaining:
             final_status = JobSourceTaskStatus.PARTIALLY_PROCESSED
             window_waiting = True
-        elif had_errors:
-            final_status = JobSourceTaskStatus.PARTIALLY_PROCESSED if has_remaining else JobSourceTaskStatus.COMPLETED_PARTIAL
+        elif had_errors or (task.source_type == SourceType.KAGGLE.value and task.error_count):
+            final_status = JobSourceTaskStatus.COMPLETED_PARTIAL
         else:
             final_status = JobSourceTaskStatus.COMPLETED
 

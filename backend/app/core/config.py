@@ -4,10 +4,12 @@ Combines settings for Data Curation (App B) and Dataset Annotation (App A).
 """
 
 import math
+from datetime import time
 from functools import lru_cache
 import os
 from pathlib import Path
 from typing import List, Set, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -94,6 +96,8 @@ class Settings(BaseSettings):
 
     # -- NAS Direct Connection (SFTP / SMB) ----------------------------------
     nas_health_check_interval_seconds: float = 15.0
+    reporting_timezone: str = "Asia/Kolkata"
+    reporting_time: str = "18:00"
     nas_health_stale_ttl_seconds: float = 60.0
     nas_storage_type: str = "sftp"
     nas_host: Optional[str] = None
@@ -169,6 +173,23 @@ class Settings(BaseSettings):
     @property
     def api_key_set(self) -> set[str]:
         return {k.strip() for k in self.api_keys.split(",") if k.strip()}
+
+    @field_validator("reporting_timezone")
+    @classmethod
+    def validate_reporting_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("REPORTING_TIMEZONE must be an IANA time zone") from exc
+        return value
+
+    @field_validator("reporting_time")
+    @classmethod
+    def validate_reporting_time(cls, value: str) -> str:
+        schedule = time.fromisoformat(value)
+        if schedule.tzinfo is not None or len(value) != 5:
+            raise ValueError("REPORTING_TIME must use local 24-hour HH:MM")
+        return value
 
     @property
     def cors_allowed_origins_list(self) -> list[str]:

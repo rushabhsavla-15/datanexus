@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from uuid import UUID
 
-import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -32,7 +31,13 @@ from app.utils.xanylabeling_validator import (
 from app.curation.db.session import SessionLocal
 from app.curation.db.models.asset import Asset
 from app.curation.db.models.job import Job
-from app.curation.services.threshold_utils import resolve_auto_annotate_thresholds
+from app.curation.services.threshold_utils import (
+    DEFAULT_NMS_IOU,
+    resolve_annotation_nms_iou,
+    resolve_auto_annotate_thresholds,
+)
+from app.handoff.annotation_masks import mask_to_polygon
+from app.handoff.annotation_nms import annotation_keep_indices
 from app.curation.storage import asset_files
 from app.curation.filtering.sam3_filter import Sam3Verifier
 from app.annotation.models import Dataset, DatasetDirectory, DatasetFile
@@ -590,6 +595,7 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
             default_fineness=0.001,
         )
 
+        nms_iou = resolve_annotation_nms_iou(job.config, proj.ai_config if proj else None)
         seg_tasks = ("SEGMENTATION", "INSTANCE_SEGMENTATION", "SEMANTIC_SEGMENTATION")
 
         taxonomy_labels = _resolve_taxonomy_labels(proj, job)
@@ -754,6 +760,7 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                                     need_masks=(task_type in seg_tasks),
                                     min_score=conf_threshold,
                                     mask_threshold=mask_threshold,
+                                    return_mask_probabilities=(task_type in seg_tasks),
                                 )
                             else:
                                 res = verifier.infer_concept(image_or_state, prompt_text)
@@ -766,9 +773,9 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                             infer_w, infer_h = infer_size
 
                             if boxes is not None and len(scores) > 0:
-                                boxes_np = boxes.detach().cpu().numpy() if hasattr(boxes, "detach") else np.asarray(boxes)
+                                boxes_np = boxes.detach().float().cpu().numpy() if hasattr(boxes, "detach") else np.asarray(boxes)
                                 masks_np = (
-                                    masks.detach().cpu().numpy()
+                                    (masks.detach().float() if masks.is_floating_point() else masks.detach()).cpu().numpy()
                                     if (masks is not None and hasattr(masks, "detach"))
                                     else (np.asarray(masks) if masks is not None else None)
                                 )
@@ -803,23 +810,9 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
 
                                 # --- SEGMENTATION / MASK TASK ---
                                 if task_type in seg_tasks:
-                                    polygon_pts: List[List[float]] = []
-                                    if m_item is not None:
-                                        m = m_item
-                                        if m.ndim == 3:
-                                            m = m[0]
-                                        m_uint8 = (m > mask_threshold).astype(np.uint8) if m.dtype.kind == "f" else (m > 0).astype(np.uint8)
-                                        if m_uint8.shape != (img_h, img_w):
-                                            m_uint8 = cv2.resize(m_uint8, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
-                                        contours, _ = cv2.findContours(m_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                                        if contours:
-                                            largest_c = max(contours, key=cv2.contourArea)
-                                            if cv2.contourArea(largest_c) > 1.0:
-                                                epsilon = mask_fineness * cv2.arcLength(largest_c, True)
-                                                approx = cv2.approxPolyDP(largest_c, epsilon, True)
-                                                if len(approx) >= 3:
-                                                    polygon_pts = [[round(float(p[0][0]), 2), round(float(p[0][1]), 2)] for p in approx]
-
+                                    polygon_pts = mask_to_polygon(
+                                        m_item, (x0, y0, x1, y1), (img_w, img_h), mask_threshold, mask_fineness,
+                                    )
                                     if not polygon_pts:
                                         # Never emit a 4-point bounding box disguised as a segmentation mask
                                         continue
@@ -878,6 +871,10 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                                         "mask": None,
                                     })
 
+                    if shapes:
+                        keep = annotation_keep_indices(shapes, nms_iou)
+                        shapes = [shapes[index] for index in keep]
+                        label_lines = [label_lines[index] for index in keep]
                     image_or_state = None
                     res = None
 
@@ -1101,11 +1098,12 @@ def annotate_single_image_with_sam3(
     conf_threshold: float,
     mask_threshold: float,
     mask_fineness: float,
+    nms_iou_threshold: float = DEFAULT_NMS_IOU,
     output_json_path: Optional[Path] = None,
     relative_image_path: Optional[str] = None,
     extra_flags: Optional[Dict[str, Any]] = None,
 ) -> tuple[bool, float, Optional[Dict[str, Any]]]:
-    """Run SAM 3.1 once on an image to both verify relevance and build contract-compliant X-AnyLabeling JSON."""
+    """Reuse SAM 3.1 image state across prompts to build X-AnyLabeling JSON."""
     import torch
     from contextlib import nullcontext
 
@@ -1136,6 +1134,7 @@ def annotate_single_image_with_sam3(
                     need_masks=(task_norm in seg_tasks),
                     min_score=conf_threshold,
                     mask_threshold=mask_threshold,
+                    return_mask_probabilities=(task_norm in seg_tasks),
                 )
                 if res.get("state") is not None:
                     state = res["state"]
@@ -1146,9 +1145,9 @@ def annotate_single_image_with_sam3(
                 if boxes is None or len(scores) == 0:
                     continue
 
-                boxes_np = boxes.detach().cpu().numpy() if hasattr(boxes, "detach") else np.asarray(boxes)
+                boxes_np = boxes.detach().float().cpu().numpy() if hasattr(boxes, "detach") else np.asarray(boxes)
                 masks_np = (
-                    masks.detach().cpu().numpy()
+                    (masks.detach().float() if masks.is_floating_point() else masks.detach()).cpu().numpy()
                     if (masks is not None and hasattr(masks, "detach"))
                     else (np.asarray(masks) if masks is not None else None)
                 )
@@ -1171,19 +1170,9 @@ def annotate_single_image_with_sam3(
 
                     if task_norm in seg_tasks:
                         m_item = masks_np[b_idx] if (masks_np is not None and b_idx < len(masks_np)) else None
-                        polygon_pts: List[List[float]] = []
-                        if m_item is not None:
-                            m = m_item[0] if m_item.ndim == 3 else m_item
-                            m_uint8 = (m > mask_threshold).astype(np.uint8) if m.dtype.kind == "f" else (m > 0).astype(np.uint8)
-                            if m_uint8.shape != (img_h, img_w):
-                                m_uint8 = cv2.resize(m_uint8, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
-                            contours, _ = cv2.findContours(m_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                            if contours:
-                                largest_c = max(contours, key=cv2.contourArea)
-                                if cv2.contourArea(largest_c) > 1.0:
-                                    approx = cv2.approxPolyDP(largest_c, mask_fineness * cv2.arcLength(largest_c, True), True)
-                                    if len(approx) >= 3:
-                                        polygon_pts = [[round(float(p[0][0]), 2), round(float(p[0][1]), 2)] for p in approx]
+                        polygon_pts = mask_to_polygon(
+                            m_item, (x0, y0, x1, y1), (img_w, img_h), mask_threshold, mask_fineness,
+                        )
                         if not polygon_pts:
                             continue
                         shapes.append({
@@ -1223,6 +1212,7 @@ def annotate_single_image_with_sam3(
                             "mask": None,
                         })
 
+    shapes = [shapes[index] for index in annotation_keep_indices(shapes, nms_iou_threshold)]
     is_cls_task = task_norm in ("CLASSIFICATION", "IMAGE_CLASSIFICATION")
     if (is_cls_task and not cls_flags and not shapes) or (not is_cls_task and not shapes):
         return False, max_score, None
@@ -1277,6 +1267,8 @@ def annotate_assets_locally(db: Any, job: Job, asset_ids: List[str]) -> int:
         proj.ai_config if proj else None,
     )
 
+    nms_iou = resolve_annotation_nms_iou(job.config, proj.ai_config if proj else None)
+
     asset_uuids = []
     for aid in asset_ids:
         try:
@@ -1320,6 +1312,7 @@ def annotate_assets_locally(db: Any, job: Job, asset_ids: List[str]) -> int:
                 conf_threshold=conf_threshold,
                 mask_threshold=mask_threshold,
                 mask_fineness=mask_fineness,
+                nms_iou_threshold=nms_iou,
                 output_json_path=json_path,
                 relative_image_path=rel_img_path,
             )
