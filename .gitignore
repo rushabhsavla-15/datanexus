@@ -63,3 +63,16 @@ data_sourcing_automation/
 !/local-app/annotator_agent/__init__.py
 !/local-app/annotator_agent/local_cache.py
 !/local-app/requirements_agent.txt
+!/local-app/README.md
+!/local-app/.env.example
+!/local-app/run_agent.sh
+!/local-app/run_agent.ps1
+!/local-app/run_gui.sh
+!/local-app/run_gui.bat
+!/local-app/setup_desktop.sh
+!/local-app/setup_desktop.bat
+!/local-app/setup_desktop_icon.py
+!/local-app/assets/
+/local-app/assets/*
+!/local-app/assets/app_icon.ico
+!/local-app/assets/app_icon.png

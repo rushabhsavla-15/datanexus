@@ -14,7 +14,7 @@ DataNexus collects and filters images, assigns them to annotators, and tracks re
 | --- | --- |
 | Admin web UI | [React routes](frontend/src/router.tsx), [screens](frontend/src/pages), [API clients](frontend/src/api) |
 | API and database | [FastAPI entry point](backend/app/main.py), [domain modules](backend/app), [database migrations](backend/alembic) |
-| Desktop annotator | [Client entry point](local-app/desktop_app.py), [annotation agent](local-app/annotator_agent), [desktop API routes](backend/app/compat/router.py) |
+| Desktop annotator | [Workstation setup](local-app/README.md), [client entry point](local-app/desktop_app.py), [annotation agent](local-app/annotator_agent), [desktop API routes](backend/app/compat/router.py) |
 | Deployment and operations | [Compose services](docker-compose.yml), [gateway configuration](nginx/nginx.conf), [operations scripts](scripts) |
 | Documentation | [Deployment](docs/guides/DEPLOYMENT.md), [user guide](docs/guides/USER_GUIDE.md), [database migration](docs/guides/DATABASE_MIGRATION.md), [architecture reference](docs/architecture/platform/reference), [historical reports and plans](docs/archive) |
 
@@ -38,4 +38,6 @@ With the default Compose configuration:
 | Desktop client gateway | http://localhost:8083 |
 | Celery Flower | http://localhost:5555/flower/ |
 
-Run `./scripts/health.sh` to check the running stack. Run `cd backend && uv run pytest` for the backend tests.
+Run `./scripts/health.sh` to check the running stack.
+
+For host-side backend development, run `uv sync --locked` inside `backend/` to create its local `.venv`. Run `uv run pytest` from the same directory for backend tests. The desktop client uses its own Python environment on each workstation.

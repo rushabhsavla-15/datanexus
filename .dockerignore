@@ -13,3 +13,9 @@ work_data/
 backups/
 logs/
 model_cache/
+artifacts/
+admin-web/
+data_sourcing_automation/
+desktop-app/
+local-app/.env
+local-app/config.env
