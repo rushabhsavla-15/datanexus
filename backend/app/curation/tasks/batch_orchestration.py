@@ -607,7 +607,36 @@ def process_active_batch(self, job_id: str):
                 from app.curation.tasks.nas_tasks import process_nas_upload_queue
                 enqueue_nas_batch(batch_id, job_uuid, manifest_path)
                 process_nas_upload_queue.delay()
-        logger.info(f"[BATCH ORCHESTRATION] Batch {batch_id} finalized with {progress['accepted']} images; enqueued for NAS upload.")
+                logger.info(f"[BATCH ORCHESTRATION] Batch {batch_id} finalized with {progress['accepted']} images; enqueued for NAS upload.")
+            else:
+                # All accepted assets for this batch may already be uploaded to NAS (nas://).
+                # If there are no unuploaded accepted assets and no active transfer, mark the batch COMPLETED
+                # so the orchestrator can advance to the next batch for any remaining shortfall.
+                already_uploaded_count = orchestrator.db.execute(
+                    select(func.count(Asset.id)).where(
+                        Asset.batch_id == batch_id,
+                        Asset.status == AssetStatus.COMPLETED,
+                        Asset.nas_path.like("nas://%"),
+                    )
+                ).scalar() or 0
+                active_transfer = orchestrator.db.execute(
+                    select(NasTransferBatch.id).where(
+                        NasTransferBatch.batch_id == batch_id,
+                        NasTransferBatch.transfer_status.in_([
+                            TransferStatus.PENDING,
+                            TransferStatus.UPLOADING,
+                            TransferStatus.VERIFIED,
+                        ]),
+                    )
+                ).first()
+                if already_uploaded_count > 0 and not active_transfer:
+                    orchestrator.batch_repo.reconcile_batch_counters(batch_id)
+                    orchestrator.batch_repo.set_status(batch_id, BatchStatus.COMPLETED)
+                    orchestrator.db.commit()
+                    logger.info(
+                        f"[BATCH ORCHESTRATION] Batch {batch_id} has {already_uploaded_count} already-uploaded NAS assets "
+                        f"and 0 unuploaded assets; marked COMPLETED."
+                    )
 
         # Check if the overall job needs another batch
         with session_scope() as db:
@@ -1009,6 +1038,31 @@ def reconcile_batch_lifecycle(self) -> dict:
                 )
                 active_transfer = db.execute(transfer_stmt).scalars().first()
                 if not active_transfer:
+                    unuploaded_count = db.execute(
+                        select(func.count(Asset.id)).where(
+                            Asset.batch_id == batch.id,
+                            Asset.status.in_([AssetStatus.RELEVANCE_PASSED, AssetStatus.READY_FOR_UPLOAD, AssetStatus.COMPLETED]),
+                            Asset.nas_path.is_not(None),
+                            ~Asset.nas_path.like("nas://%"),
+                        )
+                    ).scalar() or 0
+                    uploaded_count = db.execute(
+                        select(func.count(Asset.id)).where(
+                            Asset.batch_id == batch.id,
+                            Asset.status == AssetStatus.COMPLETED,
+                            Asset.nas_path.like("nas://%"),
+                        )
+                    ).scalar() or 0
+                    if unuploaded_count == 0 and uploaded_count > 0:
+                        batch_repo = ImageBatchRepository(db)
+                        batch_repo.reconcile_batch_counters(batch.id)
+                        batch_repo.set_status(batch.id, BatchStatus.COMPLETED)
+                        db.commit()
+                        logger.info(
+                            f"[RECONCILIATION] Batch {batch.id} in READY_FOR_UPLOAD already has {uploaded_count} "
+                            f"NAS-uploaded assets and 0 unuploaded assets; marked COMPLETED."
+                        )
+                        continue
                     logger.info(f"[RECONCILIATION] Batch {batch.id} in READY_FOR_UPLOAD has no active transfer. Enqueuing...")
                     from app.curation.storage.nas_writer import enqueue_nas_batch
                     from app.curation.tasks.nas_tasks import process_nas_upload_queue

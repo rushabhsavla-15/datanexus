@@ -6,7 +6,7 @@ import { useAuth } from '@/lib/auth'
 import { useTheme } from '@/theme/redxColors'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { getGlobalAssignmentOverview } from '@/api/projects'
+import { listAssignments } from '@/api/annotation'
 import {
   LogOutIcon,
   UserIcon,
@@ -39,29 +39,29 @@ export function Topbar({ title, left, right }: { title: string; left?: ReactNode
   const notifInitRef = useRef(false)
 
   const canReview = Boolean(
-    user && ['SUPER_ADMIN', 'ADMIN', 'DATA_ENGINEER', 'REVIEWER'].includes(user.role),
+    user && ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'DATA_ENGINEER', 'REVIEWER'].includes(user.role),
   )
 
   const fetchNotifications = async () => {
     if (!canReview) return
     setLoadingNotif(true)
     try {
-      const ov = await getGlobalAssignmentOverview()
+      const assignments = await listAssignments()
       const list: PendingBatchNotif[] = []
-      for (const ann of ov.annotators || []) {
-        for (const b of ann.batches || []) {
-          const pend = b.pending_review ?? 0
-          if (pend > 0 || b.status === 'SUBMITTED_FOR_REVIEW') {
-            list.push({
-              assignment_id: b.assignment_id,
-              annotator_username: ann.annotator_username,
-              project_name: ann.project_name,
-              pending_review: pend,
-              image_count: b.image_count,
-              status: b.status,
-              updated_at: b.updated_at ?? null,
-            })
-          }
+      for (const a of assignments || []) {
+        if (a.status === 'CANCELLED') continue
+        const pend = a.pending_review_count ?? 0
+        const isSubmitted = ['SUBMITTED_FOR_REVIEW', 'COMPLETION_REQUESTED'].includes(a.status)
+        if (pend > 0 || isSubmitted) {
+          list.push({
+            assignment_id: a.id,
+            annotator_username: a.assignee_username || `User #${a.annotator_id ?? ''}`,
+            project_name: a.dataset_name || `Dataset #${a.dataset_id}`,
+            pending_review: pend,
+            image_count: a.allocated_count ?? a.target_file_count ?? 0,
+            status: a.status,
+            updated_at: a.updated_at ?? null,
+          })
         }
       }
       list.sort((a, b) => b.assignment_id - a.assignment_id)

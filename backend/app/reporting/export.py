@@ -87,9 +87,6 @@ def sheets(report):
             if r["level"] == "project"
         ],
         "Task Details": report["tasks"],
-        "Validation & Rejections": [
-            r for r in report["decisions"] if r["action"] != "RESUBMITTED"
-        ],
         "Re-annotation History": [
             r for r in report["decisions"] if r["action"] in ("REJECTED", "RESUBMITTED")
         ],
@@ -114,7 +111,6 @@ def render(report, kind, report_type="management"):
             "Executive Summary",
             "Annotator Performance",
             "Task Details",
-            "Validation & Rejections",
             "Re-annotation History",
         ),
         "projects": (
@@ -254,9 +250,29 @@ def render(report, kind, report_type="management"):
             for key in data[0]
             if key not in ("project_id", "annotator_id", "level", "is_total")
         ]
+        def _is_seconds_col(col_key: str) -> bool:
+            return col_key.endswith("_seconds") or col_key == "elapsed_seconds_per_image"
+
+        def _format_header(col_key: str) -> str:
+            if col_key == "elapsed_seconds_per_image":
+                return "Elapsed Hours Per Image"
+            if col_key.endswith("_seconds"):
+                return col_key[:-8].replace("_", " ").title() + " Hours"
+            return col_key.replace("_", " ").title()
+
+        def _format_cell(col_key: str, val) -> str:
+            if val is None:
+                return "—"
+            if col_key == "metric":
+                return str(METRIC_LABELS.get(val, val))
+            if _is_seconds_col(col_key) and isinstance(val, (int, float)) and not isinstance(val, bool):
+                hrs = float(val) / 3600.0
+                return f"{hrs:.2f}" if (hrs == 0 or abs(hrs) >= 0.01) else f"{hrs:.4f}"
+            return str(val)
+
         header = [
             Paragraph(
-                f'<font color="white">{escape(key.replace("_", " ").title())}</font>',
+                f'<font color="white">{escape(_format_header(key))}</font>',
                 cell,
             )
             for key in columns
@@ -264,13 +280,7 @@ def render(report, kind, report_type="management"):
         content = [
             [
                 Paragraph(
-                    escape(
-                        str(METRIC_LABELS.get(row.get(key), row.get(key)))
-                        if key == "metric"
-                        else str(row.get(key))
-                        if row.get(key) is not None
-                        else "—"
-                    ),
+                    escape(_format_cell(key, row.get(key))),
                     cell,
                 )
                 for key in columns

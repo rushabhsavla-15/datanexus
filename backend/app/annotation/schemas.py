@@ -79,8 +79,9 @@ class DatasetCreate(BaseModel):
     description: Optional[str] = None
     assigned_under: Optional[str] = None
     project_status: str = "ACTIVE"
-    remote_name: str
+    remote_name: Optional[str] = None
     remote_path: str
+    auto_scan: bool = True
 
 
 class DatasetOut(BaseModel):

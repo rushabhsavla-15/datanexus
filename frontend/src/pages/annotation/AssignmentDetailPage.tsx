@@ -1,6 +1,6 @@
 import { rectangleBounds } from '@/lib/annotationGeometry'
 import { useState, useEffect, useCallback } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, Link, useLocation } from 'react-router-dom'
 import { Topbar } from '@/components/layout/Topbar'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -26,8 +26,36 @@ import {
 } from '@/api/annotation'
 import { ArrowLeftIcon, BanIcon, CheckCircle2Icon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, EyeIcon, ImageIcon, PauseIcon, PlayIcon, SendIcon, Trash2Icon, XCircleIcon } from 'lucide-react'
 
+const CLASS_PALETTE = [
+  '#3B82F6', // blue
+  '#10B981', // emerald
+  '#F59E0B', // amber
+  '#EF4444', // red
+  '#8B5CF6', // violet
+  '#EC4899', // pink
+  '#06B6D4', // cyan
+  '#F97316', // orange
+  '#84CC16', // lime
+  '#6366F1', // indigo
+  '#14B8A6', // teal
+  '#E11D48', // rose
+]
+
+function buildClassColorMap(shapes: Array<{ label?: string }>): Record<string, string> {
+  const map: Record<string, string> = {}
+  const uniqueLabels = Array.from(
+    new Set(shapes.map((s) => (s.label || 'object').trim().toLowerCase()))
+  ).sort()
+  uniqueLabels.forEach((lbl, idx) => {
+    map[lbl] = CLASS_PALETTE[idx % CLASS_PALETTE.length]
+  })
+  return map
+}
+
 export function AssignmentDetailPage() {
   const { assignmentId } = useParams<{ assignmentId: string }>()
+  const location = useLocation()
+  const backTo = (location.state as { from?: string } | null)?.from || '/annotation/assignments'
   const id = Number(assignmentId)
 
   const [assignment, setAssignment] = useState<Assignment | null>(null)
@@ -52,12 +80,19 @@ export function AssignmentDetailPage() {
       setInspectImageUrl(null)
     }
     try {
+      let imgErr: string | null = null
       const [annData, blobUrl] = await Promise.all([
         getAssignmentItemAnnotation(id, item.id),
-        fetchAssignmentImageBlobUrl(id, item.file_id).catch(() => null),
+        fetchAssignmentImageBlobUrl(id, item.file_id).catch((e: unknown) => {
+          imgErr = e instanceof Error ? e.message : 'Image preview unavailable'
+          return null
+        }),
       ])
       setInspectPayload(annData)
       setInspectImageUrl(blobUrl)
+      if (!blobUrl && imgErr) {
+        setInspectError(imgErr)
+      }
       if (annData.annotation_json?.imageWidth && annData.annotation_json?.imageHeight) {
         setImgNaturalSize({
           w: annData.annotation_json.imageWidth,
@@ -156,7 +191,7 @@ export function AssignmentDetailPage() {
         right={
           <div className="flex items-center gap-2">
             <Button asChild variant="outline" size="sm">
-              <Link to="/annotation/assignments">
+              <Link to={backTo}>
                 <ArrowLeftIcon className="mr-1.5 size-3.5" /> Back
               </Link>
             </Button>
@@ -460,57 +495,64 @@ export function AssignmentDetailPage() {
                         preserveAspectRatio="none"
                         className="absolute inset-0 w-full h-full pointer-events-none"
                       >
-                        {(inspectPayload.annotation_json?.shapes || []).map((shp, idx) => {
-                          const pts = shp.points || []
-                          const st = (shp.shape_type || '').toLowerCase()
-                          const labelText = shp.score !== undefined
-                            ? `${shp.label || 'object'} (${Number(shp.score).toFixed(2)})`
-                            : (shp.label || 'object')
-                          if (st === 'rectangle') {
-                            const bounds = rectangleBounds(pts)
-                            if (!bounds) return null
-                            const { x, y, width, height } = bounds
-                            return (
-                              <g key={idx}>
-                                <rect
-                                  x={x}
-                                  y={y}
-                                  width={width}
-                                  height={height}
-                                  fill="rgba(16, 185, 129, 0.15)"
-                                  stroke="#10b981"
-                                  strokeWidth="2.5"
-                                  vectorEffect="non-scaling-stroke"
-                                />
-                                <rect x={x} y={Math.max(0, y - 20)} width={Math.max(60, labelText.length * 7)} height={20} fill="#10b981" />
-                                <text x={x + 4} y={Math.max(14, y - 5)} fill="#ffffff" fontSize="13" fontWeight="bold">
-                                  {labelText}
-                                </text>
-                              </g>
-                            )
-                          }
-                          if (pts.length >= 3) {
-                            const polyPts = pts.map((p) => `${p[0]},${p[1]}`).join(' ')
-                            const x0 = pts[0][0]
-                            const y0 = pts[0][1]
-                            return (
-                              <g key={idx}>
-                                <polygon
-                                  points={polyPts}
-                                  fill="rgba(59, 130, 246, 0.25)"
-                                  stroke="#3b82f6"
-                                  strokeWidth="2.5"
-                                  vectorEffect="non-scaling-stroke"
-                                />
-                                <rect x={x0} y={Math.max(0, y0 - 20)} width={Math.max(60, labelText.length * 7)} height={20} fill="#3b82f6" />
-                                <text x={x0 + 4} y={Math.max(14, y0 - 5)} fill="#ffffff" fontSize="13" fontWeight="bold">
-                                  {labelText}
-                                </text>
-                              </g>
-                            )
-                          }
-                          return null
-                        })}
+                        {(() => {
+                          const shapes = inspectPayload.annotation_json?.shapes || []
+                          const colorMap = buildClassColorMap(shapes)
+                          return shapes.map((shp, idx) => {
+                            const pts = shp.points || []
+                            const st = (shp.shape_type || '').toLowerCase()
+                            const clsKey = (shp.label || 'object').trim().toLowerCase()
+                            const color = colorMap[clsKey] || CLASS_PALETTE[0]
+                            const fill = `${color}33`
+                            const labelText = shp.score !== undefined
+                              ? `${shp.label || 'object'} (${Number(shp.score).toFixed(2)})`
+                              : (shp.label || 'object')
+                            if (st === 'rectangle') {
+                              const bounds = rectangleBounds(pts)
+                              if (!bounds) return null
+                              const { x, y, width, height } = bounds
+                              return (
+                                <g key={idx}>
+                                  <rect
+                                    x={x}
+                                    y={y}
+                                    width={width}
+                                    height={height}
+                                    fill={fill}
+                                    stroke={color}
+                                    strokeWidth="2.5"
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                  <rect x={x} y={Math.max(0, y - 20)} width={Math.max(60, labelText.length * 7)} height={20} fill={color} />
+                                  <text x={x + 4} y={Math.max(14, y - 5)} fill="#ffffff" fontSize="13" fontWeight="bold">
+                                    {labelText}
+                                  </text>
+                                </g>
+                              )
+                            }
+                            if (pts.length >= 3) {
+                              const polyPts = pts.map((p) => `${p[0]},${p[1]}`).join(' ')
+                              const x0 = pts[0][0]
+                              const y0 = pts[0][1]
+                              return (
+                                <g key={idx}>
+                                  <polygon
+                                    points={polyPts}
+                                    fill={fill}
+                                    stroke={color}
+                                    strokeWidth="2.5"
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                  <rect x={x0} y={Math.max(0, y0 - 20)} width={Math.max(60, labelText.length * 7)} height={20} fill={color} />
+                                  <text x={x0 + 4} y={Math.max(14, y0 - 5)} fill="#ffffff" fontSize="13" fontWeight="bold">
+                                    {labelText}
+                                  </text>
+                                </g>
+                              )
+                            }
+                            return null
+                          })
+                        })()}
                       </svg>
                     </div>
                   ) : (

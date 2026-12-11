@@ -344,6 +344,65 @@ def build_directory_tree_counts(entries: List[CatalogEntry]) -> Dict[str, Direct
     return dirs
 
 
+class NasConfigCatalogAdapter:
+    """Walks a NAS directory using the Settings-configured NasConfigService client."""
+
+    def __init__(self, params):
+        self.params = params
+
+    def scan_files(
+        self,
+        remote_name: str,
+        remote_path: str,
+        image_extensions: Set[str],
+        exclusions: List[str],
+    ) -> Generator[CatalogEntry, None, None]:
+        from app.curation.connectors.nas.base import open_client
+
+        base_rel = remote_path.strip("/")
+        prefix = f"{base_rel}/" if base_rel else ""
+
+        with open_client(self.params) as client:
+            for rf in client.walk(rel=base_rel, recursive=True):
+                raw_path = rf.path
+                if prefix and raw_path.startswith(prefix):
+                    rel_path = raw_path[len(prefix):]
+                elif base_rel and raw_path == base_rel:
+                    continue
+                else:
+                    rel_path = raw_path
+
+                if any(ex in rel_path for ex in exclusions):
+                    continue
+
+                try:
+                    norm_path = sanitize_relative_path(rel_path)
+                except ValueError as exc:
+                    logger.warning(f"Skipping unsafe path '{rel_path}': {exc}")
+                    continue
+
+                basename = os.path.basename(norm_path)
+                ext, cat = classify_file(basename, image_extensions)
+                raw_mtime = rf.mtime
+                if isinstance(raw_mtime, (int, float)):
+                    mtime = datetime.fromtimestamp(raw_mtime, tz=timezone.utc)
+                elif isinstance(raw_mtime, datetime):
+                    mtime = raw_mtime.replace(tzinfo=timezone.utc) if raw_mtime.tzinfo is None else raw_mtime
+                else:
+                    mtime = None
+                fp = f"{rf.size}:{int(mtime.timestamp()) if mtime else 0}"
+
+                yield CatalogEntry(
+                    normalized_path=norm_path,
+                    basename=basename,
+                    extension=ext,
+                    category=cat,
+                    size=rf.size,
+                    remote_mtime=mtime,
+                    fingerprint=fp,
+                )
+
+
 def calculate_catalog_version(entries: List[CatalogEntry]) -> str:
     """Calculate an immutable version hash for a catalog snapshot."""
     h = hashlib.sha256()

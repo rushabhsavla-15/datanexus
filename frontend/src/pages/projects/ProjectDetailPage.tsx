@@ -1077,12 +1077,13 @@ export function ProjectDetailPage() {
                     </Button>
                     <Button
                       size="sm"
+                      title={`Scan /${nasBrowserPath || '(NAS Root)'}`}
                       onClick={() => {
                         setNasSourceFolder(nasBrowserPath)
                         setShowJobModal(true)
                       }}
                     >
-                      Use This Folder & Launch
+                      Use "{nasBrowserPath ? nasBrowserPath.split('/').pop() : 'NAS Root'}" &amp; Launch
                     </Button>
                   </div>
                 </div>
@@ -1098,6 +1099,16 @@ export function ProjectDetailPage() {
                     </Badge>
                   )}
                 </div>
+
+                {nasBrowserFolders.length > 0 && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <strong>Subfolders present ({nasBrowserFolders.length}):</strong> Launching from{' '}
+                    <code className="font-mono">/{nasBrowserPath || '(NAS Root)'}</code> will recursively scan{' '}
+                    <strong>all</strong> subfolders ({nasBrowserFolders.slice(0, 4).join(', ')}
+                    {nasBrowserFolders.length > 4 ? ', ...' : ''}). Click a specific subfolder below if you only want to
+                    process that folder.
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-md border border-border/60 bg-muted/20 p-3">
                   <div className="space-y-1">

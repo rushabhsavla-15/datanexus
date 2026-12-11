@@ -9,6 +9,7 @@ import {
   PlusIcon,
   LogOutIcon,
   LayersIcon,
+  ClipboardCheckIcon,
 } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
@@ -32,6 +33,12 @@ export function Sidebar() {
       label: 'Projects',
       to: '/projects',
       icon: FolderKanbanIcon,
+      end: false,
+    },
+    {
+      label: 'Manual Assignment',
+      to: '/manual-assignments',
+      icon: ClipboardCheckIcon,
       end: false,
     },
     {

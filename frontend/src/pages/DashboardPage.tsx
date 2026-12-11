@@ -25,10 +25,18 @@ import {
   DashboardGlobalMetrics,
   AssignmentOverviewResponse,
 } from '@/api/projects'
+import {
+  listAssignments,
+  getAnnotationOverview,
+  Assignment,
+  AnnotationOverviewResponse,
+} from '@/api/annotation'
 
 export function DashboardPage() {
   const [metrics, setMetrics] = useState<DashboardGlobalMetrics | null>(null)
   const [overview, setOverview] = useState<AssignmentOverviewResponse | null>(null)
+  const [manualOverview, setManualOverview] = useState<AnnotationOverviewResponse | null>(null)
+  const [allAssignments, setAllAssignments] = useState<Assignment[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -39,6 +47,12 @@ export function DashboardPage() {
     getGlobalAssignmentOverview()
       .then((ov) => setOverview(ov))
       .catch(() => setOverview(null))
+    getAnnotationOverview()
+      .then((mov) => setManualOverview(mov))
+      .catch(() => setManualOverview(null))
+    listAssignments()
+      .then((rows) => setAllAssignments(rows))
+      .catch(() => setAllAssignments([]))
     try {
       const data = await getDashboardGlobalMetrics()
       setMetrics(data)
@@ -54,21 +68,40 @@ export function DashboardPage() {
   }, [])
 
   const submissionNotifications = (() => {
-    const items: Array<{
-      assignment_id: number
-      annotator_username: string
-      project_name: string
-      pending_review: number
-      image_count: number
-      status: string
-      updated_at?: string | null
-    }> = []
+    const byId = new Map<
+      number,
+      {
+        assignment_id: number
+        annotator_username: string
+        project_name: string
+        pending_review: number
+        image_count: number
+        status: string
+        updated_at?: string | null
+      }
+    >()
+    for (const a of allAssignments) {
+      if (a.status === 'CANCELLED') continue
+      const pend = a.pending_review_count ?? 0
+      const isSubmitted = ['SUBMITTED_FOR_REVIEW', 'COMPLETION_REQUESTED'].includes(a.status)
+      if (pend > 0 || isSubmitted) {
+        byId.set(a.id, {
+          assignment_id: a.id,
+          annotator_username: a.assignee_username || `User #${a.annotator_id ?? ''}`,
+          project_name: a.dataset_name || `Dataset #${a.dataset_id}`,
+          pending_review: pend,
+          image_count: a.allocated_count ?? a.target_file_count ?? 0,
+          status: a.status,
+          updated_at: a.updated_at,
+        })
+      }
+    }
     if (overview?.annotators) {
       for (const ann of overview.annotators) {
         for (const b of ann.batches || []) {
           const pend = b.pending_review ?? 0
-          if (pend > 0 || b.status === 'SUBMITTED_FOR_REVIEW') {
-            items.push({
+          if ((pend > 0 || b.status === 'SUBMITTED_FOR_REVIEW') && !byId.has(b.assignment_id)) {
+            byId.set(b.assignment_id, {
               assignment_id: b.assignment_id,
               annotator_username: ann.annotator_username,
               project_name: ann.project_name,
@@ -80,9 +113,8 @@ export function DashboardPage() {
           }
         }
       }
-      items.sort((a, b) => (b.assignment_id || 0) - (a.assignment_id || 0))
     }
-    return items
+    return Array.from(byId.values()).sort((a, b) => (b.assignment_id || 0) - (a.assignment_id || 0))
   })()
 
   return (
@@ -273,7 +305,82 @@ export function DashboardPage() {
               </CardContent>
             </Card>
 
-            {overview && (
+            {/* Manual Annotation (NAS-Only) Projects */}
+            {manualOverview && manualOverview.projects.filter((mp) => !mp.project_id).length > 0 && (
+              <Card>
+                <CardHeader className="flex flex-row items-center justify-between pb-3">
+                  <div>
+                    <CardTitle className="text-base font-semibold">Manual Annotation Projects (NAS)</CardTitle>
+                    <CardDescription>
+                      Annotation-only projects created directly from existing NAS image folders.
+                    </CardDescription>
+                  </div>
+                  <Button asChild variant="ghost" size="sm">
+                    <Link to="/manual-assignments" className="gap-1 text-xs">
+                      Manage <ArrowRightIcon className="size-3.5" />
+                    </Link>
+                  </Button>
+                </CardHeader>
+                <CardContent>
+                  <div className="divide-y">
+                    {manualOverview.projects
+                      .filter((mp) => !mp.project_id)
+                      .map((mp) => (
+                        <div key={mp.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2">
+                          <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <Link
+                                  to="/manual-assignments"
+                                  className="font-semibold text-sm text-foreground hover:text-primary hover:underline truncate"
+                                >
+                                  {mp.title}
+                                </Link>
+                                <Badge variant="outline" className="font-mono text-[10px] px-1.5 py-0">
+                                  {mp.catalog_state}
+                                </Badge>
+                                <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                                  {mp.project_status}
+                                </Badge>
+                              </div>
+                              <p className="text-xs text-muted-foreground font-mono truncate">
+                                {mp.remote_name}:{mp.remote_path} • {mp.total_images} images ({mp.available_images}{' '}
+                                available, {mp.assigned_images} assigned, {mp.completed_images} completed)
+                              </p>
+                            </div>
+                            <div className="w-36 shrink-0 space-y-1">
+                              <div className="flex justify-between text-[11px] font-mono">
+                                <span className="text-muted-foreground">Progress</span>
+                                <span>{mp.progress_percent}%</span>
+                              </div>
+                              <Progress value={mp.progress_percent} className="h-1.5" />
+                            </div>
+                          </div>
+                          {mp.assignments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {mp.assignments.map((a) => (
+                                <Link
+                                  key={a.id}
+                                  to={`/annotation/assignments/${a.id}`}
+                                  className="inline-flex items-center gap-1.5 rounded border border-line-subtlest bg-muted/40 px-2 py-0.5 text-[11px] font-mono hover:border-primary/60 hover:bg-muted"
+                                >
+                                  <span className="font-semibold text-primary">#{a.id}</span>
+                                  <span>{a.annotator_username}</span>
+                                  <span className="text-muted-foreground">
+                                    ({a.completed_count}/{a.allocated_count})
+                                  </span>
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {(overview || manualOverview) && (
               <>
                 <Card>
                   <CardHeader className="pb-3">
@@ -295,7 +402,7 @@ export function DashboardPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {overview.projects.map((p) => (
+                        {(overview?.projects || []).map((p) => (
                           <tr key={p.project_id} className="border-b last:border-0">
                             <td className="py-2 pr-3 font-medium whitespace-nowrap">
                               <Link to={`/projects/${p.project_id}`} className="text-primary hover:underline">
@@ -311,6 +418,30 @@ export function DashboardPage() {
                             <td className="py-2 pl-2.5 text-right font-mono text-destructive whitespace-nowrap">{p.rejected_images}</td>
                           </tr>
                         ))}
+                        {(manualOverview?.projects || [])
+                          .filter((mp) => !mp.project_id)
+                          .map((mp) => {
+                            const uniqueAnnotators = new Set(mp.assignments.map((a) => a.annotator_id)).size
+                            return (
+                              <tr key={`manual-${mp.id}`} className="border-b last:border-0">
+                                <td className="py-2 pr-3 font-medium whitespace-nowrap">
+                                  <Link to="/manual-assignments" className="text-primary hover:underline">
+                                    {mp.title}
+                                  </Link>
+                                  <Badge variant="outline" className="ml-1.5 text-[9px] px-1 py-0">
+                                    NAS
+                                  </Badge>
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{mp.total_images}</td>
+                                <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{mp.assigned_images}</td>
+                                <td className="py-2 px-2.5 text-right font-mono text-primary-text whitespace-nowrap">{mp.available_images}</td>
+                                <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{uniqueAnnotators}</td>
+                                <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{mp.assignment_count}</td>
+                                <td className="py-2 px-2.5 text-right font-mono text-emerald-600 whitespace-nowrap">{mp.completed_images}</td>
+                                <td className="py-2 pl-2.5 text-right font-mono text-destructive whitespace-nowrap">0</td>
+                              </tr>
+                            )
+                          })}
                       </tbody>
                     </table>
                   </CardContent>
@@ -322,7 +453,7 @@ export function DashboardPage() {
                     <CardDescription>Click any batch badge to open its Accept / Reject review page</CardDescription>
                   </CardHeader>
                   <CardContent className="overflow-x-auto">
-                    {overview.annotators.length === 0 ? (
+                    {(overview?.annotators?.length ?? 0) === 0 && allAssignments.length === 0 ? (
                       <p className="text-xs text-muted-foreground py-4 text-center">No active annotator assignments.</p>
                     ) : (
                       <table className="w-full text-xs">
@@ -340,7 +471,7 @@ export function DashboardPage() {
                           </tr>
                         </thead>
                         <tbody>
-                          {overview.annotators.map((a) => (
+                          {(overview?.annotators || []).map((a) => (
                             <tr key={`${a.project_id}-${a.annotator_id}`} className="border-b last:border-0">
                               <td className="py-2 pr-3 font-medium whitespace-nowrap">
                                 <Link to="/team" className="hover:underline text-foreground">
@@ -382,6 +513,95 @@ export function DashboardPage() {
                               <td className="py-2 pl-2.5 text-right font-mono whitespace-nowrap">{a.remaining_work}</td>
                             </tr>
                           ))}
+                          {(() => {
+                            const existingBatchIds = new Set(
+                              (overview?.annotators || []).flatMap((a) => (a.batches || []).map((b) => b.assignment_id)),
+                            )
+                            const manualRows = new Map<
+                              string,
+                              {
+                                annotator_username: string
+                                dataset_name: string
+                                total_assigned: number
+                                completed: number
+                                pending_review: number
+                                accepted: number
+                                rejected: number
+                                batches: Assignment[]
+                              }
+                            >()
+                            for (const a of allAssignments) {
+                              if (a.status === 'CANCELLED' || existingBatchIds.has(a.id)) continue
+                              const uname = a.assignee_username || `User #${a.annotator_id ?? ''}`
+                              const dname = a.dataset_name || `Dataset #${a.dataset_id}`
+                              const key = `${a.dataset_id}-${a.annotator_id ?? uname}`
+                              const cur = manualRows.get(key) || {
+                                annotator_username: uname,
+                                dataset_name: dname,
+                                total_assigned: 0,
+                                completed: 0,
+                                pending_review: 0,
+                                accepted: 0,
+                                rejected: 0,
+                                batches: [],
+                              }
+                              cur.total_assigned += a.allocated_count ?? 0
+                              cur.completed += a.completed_count ?? 0
+                              cur.pending_review += a.pending_review_count ?? 0
+                              cur.accepted += a.accepted_count ?? 0
+                              cur.rejected += a.rejected_count ?? 0
+                              cur.batches.push(a)
+                              manualRows.set(key, cur)
+                            }
+                            return Array.from(manualRows.entries()).map(([key, row]) => {
+                              const rem = Math.max(0, row.total_assigned - row.completed)
+                              return (
+                                <tr key={`manual-ann-${key}`} className="border-b last:border-0">
+                                  <td className="py-2 pr-3 font-medium whitespace-nowrap">
+                                    <Link to="/team" className="hover:underline text-foreground">
+                                      {row.annotator_username}
+                                    </Link>
+                                  </td>
+                                  <td className="py-2 px-2.5 whitespace-nowrap">
+                                    <Link to="/manual-assignments" className="text-primary hover:underline">
+                                      {row.dataset_name}
+                                    </Link>
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{row.total_assigned}</td>
+                                  <td className="py-2 px-3">
+                                    <div className="flex flex-wrap gap-1">
+                                      {row.batches.map((b) => {
+                                        const hasPending =
+                                          (b.pending_review_count ?? 0) > 0 ||
+                                          ['SUBMITTED_FOR_REVIEW', 'COMPLETION_REQUESTED'].includes(b.status)
+                                        const cnt = b.allocated_count ?? 0
+                                        return (
+                                          <Link
+                                            key={b.id}
+                                            to={`/annotation/assignments/${b.id}`}
+                                            title={`Open Batch #${b.id} (${b.status})`}
+                                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] border transition-colors ${
+                                              hasPending
+                                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
+                                                : 'border-line-subtlest bg-muted/40 text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                                            }`}
+                                          >
+                                            #{b.id}
+                                            {hasPending ? ` (${b.pending_review_count ?? cnt} rev)` : ` (${cnt})`}
+                                          </Link>
+                                        )
+                                      })}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">{row.completed}</td>
+                                  <td className="py-2 px-2.5 text-right font-mono text-amber-600 whitespace-nowrap">{row.pending_review}</td>
+                                  <td className="py-2 px-2.5 text-right font-mono text-emerald-600 whitespace-nowrap">{row.accepted}</td>
+                                  <td className="py-2 px-2.5 text-right font-mono text-destructive whitespace-nowrap">{row.rejected}</td>
+                                  <td className="py-2 pl-2.5 text-right font-mono whitespace-nowrap">{rem}</td>
+                                </tr>
+                              )
+                            })
+                          })()}
                         </tbody>
                       </table>
                     )}

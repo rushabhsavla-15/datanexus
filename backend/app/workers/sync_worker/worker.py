@@ -70,16 +70,33 @@ def process_catalog_scan(db: Session, job: SyncJob, mock_base_dir: Optional[str]
     dataset.catalog_state = "SCANNING"
     db.commit()
 
-    # Determine adapter: local/mock vs real rclone
+    # Determine adapter: local/mock vs NasConfigService vs rclone
     rclone_cfg = Path(settings.RCLONE_CONFIG_PATH)
     has_local_dataset = bool(dataset.remote_path and Path(dataset.remote_path).exists())
-    is_mock = mock_base_dir is not None or has_local_dataset or not rclone_cfg.exists() or rclone_cfg.stat().st_size == 0
+    is_mock = mock_base_dir is not None or has_local_dataset
+
+    nas_params = None
+    if not is_mock:
+        try:
+            from app.curation.services.nas_config_service import NasConfigService
+            nas_svc = NasConfigService(db)
+            cfg = nas_svc.get()
+            if cfg is not None:
+                nas_params = nas_svc.params_for(cfg)
+        except Exception:
+            nas_params = None
+
     if is_mock:
         if dataset.remote_path and Path(dataset.remote_path).exists():
             base = Path("/data")
         else:
             base = Path(mock_base_dir) if mock_base_dir else Path("/data/datasets")
         adapter = LocalMockCatalogAdapter(base)
+    elif nas_params is not None:
+        from app.workers.sync_worker.catalog_adapter import NasConfigCatalogAdapter
+        adapter = NasConfigCatalogAdapter(nas_params)
+    elif not rclone_cfg.exists() or rclone_cfg.stat().st_size == 0:
+        adapter = LocalMockCatalogAdapter(Path("/data/datasets"))
     else:
         adapter = RcloneCatalogAdapter(
             rclone_bin=settings.RCLONE_BIN,

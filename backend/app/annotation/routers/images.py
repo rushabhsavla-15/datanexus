@@ -125,6 +125,100 @@ def download_assigned_image(
                     headers={"X-File-Hash": img_hash, "Content-Disposition": f'inline; filename="{cand.name}"'},
                 )
 
+    # Fallback to ds.remote_path if it is a local directory on disk
+    if ds and ds.remote_path:
+        local_remote_cand = Path(ds.remote_path) / file_rec.normalized_path.lstrip("/")
+        if local_remote_cand.is_file():
+            data = local_remote_cand.read_bytes()
+            img_hash = hashlib.sha256(data).hexdigest()
+            return Response(
+                content=data,
+                media_type=media_type,
+                headers={"X-File-Hash": img_hash, "Content-Disposition": f'inline; filename="{file_rec.basename}"'},
+            )
+
+    # On-demand NAS fallback via NasConfigService (Settings NAS) if configured
+    checked_settings_nas = False
+    if ds and ds.remote_path:
+        try:
+            from app.curation.connectors.nas.base import open_client
+            from app.curation.services.nas_config_service import NasConfigService
+
+            cfg = NasConfigService(db).get()
+            if cfg is not None:
+                checked_settings_nas = True
+                dest_path = cache_paths[0]
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                rel_norm = file_rec.normalized_path.lstrip("/")
+                nas_cands = []
+                if assignment.workspace_path:
+                    nas_cands.append(f"{assignment.workspace_path.strip('/').rstrip('/')}/{rel_norm}")
+                nas_cands.append(f"{ds.remote_path.strip('/').rstrip('/')}/{rel_norm}")
+                with open_client(NasConfigService(db).params_for(cfg)) as client:
+                    for nas_rel in nas_cands:
+                        if client.exists(nas_rel):
+                            client.download(nas_rel, dest_path)
+                            if dest_path.is_file():
+                                data = dest_path.read_bytes()
+                                img_hash = hashlib.sha256(data).hexdigest()
+                                return Response(
+                                    content=data,
+                                    media_type=media_type,
+                                    headers={
+                                        "X-File-Hash": img_hash,
+                                        "Content-Disposition": f'inline; filename="{file_rec.basename}"',
+                                    },
+                                )
+        except Exception:
+            pass
+
+    # On-demand NAS fallback via rclone if not yet cached locally (skip if NasConfigService already checked default remote)
+    from app.annotation.config import settings
+    if ds and ds.remote_name and ds.remote_path and not (checked_settings_nas and ds.remote_name == settings.DEFAULT_REMOTE_NAME):
+        try:
+            import subprocess
+            from app.annotation.config import settings
+            from app.annotation.nas_service import resolve_rclone_config_path, sync_rclone_config_from_env
+
+            sync_rclone_config_from_env()
+            config_path = resolve_rclone_config_path()
+            dest_path = cache_paths[0]
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+            rel_norm = file_rec.normalized_path.lstrip("/")
+            remote_candidates = []
+            if assignment.workspace_path:
+                remote_candidates.append(f"{ds.remote_name}:{assignment.workspace_path.rstrip('/')}/{rel_norm}")
+            remote_candidates.append(f"{ds.remote_name}:{ds.remote_path.rstrip('/')}/{rel_norm}")
+
+            for remote_src in remote_candidates:
+                cmd = [
+                    settings.RCLONE_BIN,
+                    "copyto",
+                    remote_src,
+                    str(dest_path),
+                    "--timeout",
+                    "8s",
+                    "--contimeout",
+                    "4s",
+                ]
+                if os.path.exists(config_path) and os.path.getsize(config_path) > 0:
+                    cmd.extend(["--config", config_path])
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+                if proc.returncode == 0 and dest_path.is_file():
+                    data = dest_path.read_bytes()
+                    img_hash = hashlib.sha256(data).hexdigest()
+                    return Response(
+                        content=data,
+                        media_type=media_type,
+                        headers={
+                            "X-File-Hash": img_hash,
+                            "Content-Disposition": f'inline; filename="{file_rec.basename}"',
+                        },
+                    )
+        except Exception:
+            pass
+
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Assignment cache is not ready",
@@ -189,6 +283,50 @@ def get_assigned_item_annotation(
                     break
                 except Exception:
                     pass
+        if annotation_json is None and ds and ds.remote_path:
+            # Check DatasetFile JSON records in the same dataset (co-located or annotations/ subdir)
+            try:
+                from app.curation.connectors.nas.base import open_client
+                from app.curation.services.nas_config_service import NasConfigService
+
+                img_p = Path(file_rec.normalized_path)
+                cand_rels = [
+                    str(img_p.with_suffix(".json")).lstrip("./"),
+                    str(img_p.parent / "annotations" / f"{stem}.json").lstrip("./"),
+                    (str(img_p.parent.parent / "annotations" / f"{stem}.json") if str(img_p.parent) != "." else f"annotations/{stem}.json").lstrip("./"),
+                    f"annotations/{stem}.json",
+                ]
+                json_rec = (
+                    db.query(DatasetFile)
+                    .filter(
+                        DatasetFile.dataset_id == ds.id,
+                        DatasetFile.category == "JSON",
+                        DatasetFile.normalized_path.in_(cand_rels),
+                    )
+                    .first()
+                )
+                if not json_rec:
+                    json_rec = (
+                        db.query(DatasetFile)
+                        .filter(
+                            DatasetFile.dataset_id == ds.id,
+                            DatasetFile.category == "JSON",
+                            DatasetFile.basename == f"{stem}.json",
+                        )
+                        .first()
+                    )
+                if json_rec:
+                    cfg = NasConfigService(db).get()
+                    if cfg is not None:
+                        nas_rel = f"{ds.remote_path.strip('/').rstrip('/')}/{json_rec.normalized_path.lstrip('/')}"
+                        cache_json = json_candidates[0]
+                        cache_json.parent.mkdir(parents=True, exist_ok=True)
+                        with open_client(NasConfigService(db).params_for(cfg)) as client:
+                            if client.exists(nas_rel):
+                                client.download(nas_rel, cache_json)
+                                annotation_json = json.loads(cache_json.read_text(encoding="utf-8"))
+            except Exception:
+                pass
         if annotation_json is None:
             try:
                 import uuid as _uuid

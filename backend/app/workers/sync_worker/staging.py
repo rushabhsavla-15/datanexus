@@ -202,6 +202,168 @@ def prepare_assignment_workspace(
         return True
 
     else:
+        # Check if Settings NasConfigService is configured; if so, use a single fast NAS session
+        nas_cfg = None
+        try:
+            from app.curation.services.nas_config_service import NasConfigService
+            nas_svc = NasConfigService(db)
+            nas_cfg = nas_svc.get()
+        except Exception:
+            nas_cfg = None
+
+        if nas_cfg is not None:
+            from app.curation.connectors.nas.base import open_client
+
+            clean_remote_path = dataset.remote_path.strip("/")
+            all_have_images_prefix = all(f.normalized_path.startswith("images/") for _, f in items)
+            move_dest_rel = rel_workspace_dir if all_have_images_prefix else f"{rel_workspace_dir}/images"
+
+            cache_base = Path(os.getenv("CONTROLLER_CACHE_DIR", "/app/work_data/controller_cache")).resolve()
+            cache_root = (cache_base / f"assignment_{assignment.id}").resolve()
+            cache_images = cache_root / "images"
+            cache_images.mkdir(parents=True, exist_ok=True)
+
+            # Build lookup of pre-existing JSON annotations in the dataset
+            json_files = (
+                db.query(DatasetFile.normalized_path, DatasetFile.basename)
+                .filter(DatasetFile.dataset_id == dataset.id, DatasetFile.category == "JSON")
+                .all()
+            )
+            json_by_path = {jp: jp for jp, _ in json_files}
+            json_by_stem = {}
+            for jp, jb in json_files:
+                st = Path(jb).stem
+                if st not in json_by_stem:
+                    json_by_stem[st] = jp
+
+            manifest_items = []
+            cache_manifest_items = []
+            created_dirs: set[str] = set()
+
+            def _ensure_sftp_dir(sftp, abs_dir: str) -> None:
+                if abs_dir in created_dirs or abs_dir in ("", "/"):
+                    return
+                parts = [p for p in abs_dir.split("/") if p]
+                cur = ""
+                for part in parts:
+                    cur = f"{cur}/{part}"
+                    if cur in created_dirs:
+                        continue
+                    try:
+                        sftp.stat(cur)
+                    except IOError:
+                        try:
+                            sftp.mkdir(cur)
+                        except IOError:
+                            pass
+                    created_dirs.add(cur)
+
+            with open_client(nas_svc.params_for(nas_cfg)) as client:
+                sftp = getattr(client, "_sftp", None)
+                abs_fn = getattr(client, "_abs", None)
+
+                for item, file_record in items:
+                    rel_img = file_record.normalized_path.lstrip("/")
+                    src_rel = f"{clean_remote_path}/{rel_img}"
+                    dst_rel = f"{move_dest_rel}/{rel_img}"
+                    cache_path = (cache_images / rel_img).resolve()
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+                    # Download to SSD cache (check workspace path first in case a previous attempt already moved it)
+                    if not (cache_path.is_file() and cache_path.stat().st_size == file_record.size):
+                        if client.exists(src_rel):
+                            client.download(src_rel, cache_path)
+                        elif client.exists(dst_rel):
+                            client.download(dst_rel, cache_path)
+                        else:
+                            raise RuntimeError(f"Source image missing on NAS: {src_rel}")
+
+                    # Instant server-side rename on NAS into annotator workspace
+                    if sftp is not None and abs_fn is not None:
+                        abs_src = abs_fn(src_rel)
+                        abs_dst = abs_fn(dst_rel)
+                        _ensure_sftp_dir(sftp, str(Path(abs_dst).parent))
+                        try:
+                            sftp.stat(abs_dst)
+                        except IOError:
+                            try:
+                                sftp.rename(abs_src, abs_dst)
+                            except IOError:
+                                pass
+
+                    # Download matching pre-existing JSON annotation if present
+                    img_p = Path(rel_img)
+                    stem = img_p.stem
+                    cand_paths = [
+                        str(img_p.with_suffix(".json")).lstrip("./"),
+                        str(img_p.parent / "annotations" / f"{stem}.json").lstrip("./"),
+                        (str(img_p.parent.parent / "annotations" / f"{stem}.json") if str(img_p.parent) != "." else f"annotations/{stem}.json").lstrip("./"),
+                        f"annotations/{stem}.json",
+                    ]
+                    matched_json = next((json_by_path[cp] for cp in cand_paths if cp in json_by_path), None)
+                    if not matched_json and stem in json_by_stem:
+                        matched_json = json_by_stem[stem]
+                    if matched_json:
+                        dest_json = cache_path.with_suffix(".json")
+                        if not dest_json.is_file():
+                            json_src_rel = f"{clean_remote_path}/{matched_json.lstrip('/')}"
+                            try:
+                                if client.exists(json_src_rel):
+                                    client.download(json_src_rel, dest_json)
+                            except Exception:
+                                pass
+
+                    manifest_items.append({
+                        "item_id": item.id,
+                        "file_id": file_record.id,
+                        "ordinal": item.ordinal,
+                        "relative_path": file_record.normalized_path,
+                        "size": file_record.size,
+                        "fingerprint": file_record.fingerprint,
+                    })
+                    cache_manifest_items.append({
+                        "item_id": item.id,
+                        "file_id": file_record.id,
+                        "ordinal": item.ordinal,
+                        "relative_path": f"images/{rel_img}" if not rel_img.startswith("images/") else rel_img,
+                        "size": cache_path.stat().st_size,
+                        "fingerprint": file_record.fingerprint,
+                    })
+
+                manifest_content = {
+                    "assignment_id": assignment.id,
+                    "catalog_version": assignment.catalog_version,
+                    "annotator_id": annotator.id,
+                    "dataset_id": dataset.id,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "item_count": len(manifest_items),
+                    "items": manifest_items,
+                }
+                manifest_file = cache_root / "manifest.json"
+                manifest_file.write_text(json.dumps(manifest_content, indent=2), encoding="utf-8")
+                try:
+                    client.upload(manifest_file, f"{rel_workspace_dir}/manifest.json")
+                except Exception:
+                    pass
+
+            cache_manifest = {
+                "assignment_id": assignment.id,
+                "catalog_version": assignment.catalog_version,
+                "annotator_id": annotator.id,
+                "dataset_id": dataset.id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "item_count": len(cache_manifest_items),
+                "items": cache_manifest_items,
+            }
+            _write_assignment_cache_manifest(cache_root, cache_manifest)
+            _write_ready_marker(cache_root)
+
+            assignment.workspace_path = rel_workspace_dir
+            assignment.status = "READY"
+            db.commit()
+            logger.info(f"Assignment {assignment_id} successfully staged via NasConfigService and marked READY.")
+            return True
+
         # Real Rclone NAS staging
         clean_remote_path = dataset.remote_path.strip("/")
         remote_source = f"{dataset.remote_name}:{clean_remote_path}"
@@ -274,6 +436,73 @@ def prepare_assignment_workspace(
             cache_res = subprocess.run(cache_cmd, capture_output=True, text=True, timeout=settings.TRANSFER_TIMEOUT_SECONDS)
             if cache_res.returncode != 0:
                 raise RuntimeError(f"Rclone SSD cache copy failed (code {cache_res.returncode}): {cache_res.stderr[:500]}")
+
+            # Also stage matching pre-existing JSON annotations (same dir, annotations/ subdir, or stem match)
+            json_files = (
+                db.query(DatasetFile.normalized_path, DatasetFile.basename)
+                .filter(DatasetFile.dataset_id == dataset.id, DatasetFile.category == "JSON")
+                .all()
+            )
+            if json_files:
+                json_by_path = {jp: jp for jp, _ in json_files}
+                json_by_stem = {}
+                for jp, jb in json_files:
+                    st = Path(jb).stem
+                    if st not in json_by_stem:
+                        json_by_stem[st] = jp
+
+                json_pairs = []
+                for _, file_record in items:
+                    img_p = Path(file_record.normalized_path)
+                    stem = img_p.stem
+                    cand_paths = [
+                        str(img_p.with_suffix(".json")),
+                        str(img_p.parent / "annotations" / f"{stem}.json"),
+                        str(img_p.parent.parent / "annotations" / f"{stem}.json") if str(img_p.parent) != "." else f"annotations/{stem}.json",
+                        f"annotations/{stem}.json",
+                    ]
+                    matched_json = None
+                    for cp in cand_paths:
+                        norm_cp = cp.lstrip("./")
+                        if norm_cp in json_by_path:
+                            matched_json = json_by_path[norm_cp]
+                            break
+                    if not matched_json and stem in json_by_stem:
+                        matched_json = json_by_stem[stem]
+                    if matched_json:
+                        json_pairs.append((matched_json, (cache_images / file_record.normalized_path).with_suffix(".json")))
+
+                if json_pairs:
+                    with tempfile.TemporaryDirectory() as json_tmp_dir:
+                        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as jtf:
+                            for src_rel, _ in json_pairs:
+                                jtf.write(src_rel + "\n")
+                            jlist_path = jtf.name
+                        try:
+                            jcopy_cmd = [
+                                settings.RCLONE_BIN,
+                                "copy",
+                                remote_source,
+                                json_tmp_dir,
+                                "--files-from-raw", jlist_path,
+                                "--transfers", str(settings.RCLONE_TRANSFERS),
+                                "--checkers", str(settings.RCLONE_CHECKERS),
+                                "--timeout", settings.RCLONE_TIMEOUT,
+                                "--contimeout", settings.RCLONE_CONNECT_TIMEOUT,
+                            ]
+                            if settings.RCLONE_CONFIG_PATH and Path(settings.RCLONE_CONFIG_PATH).exists():
+                                jcopy_cmd += ["--config", settings.RCLONE_CONFIG_PATH]
+                            subprocess.run(jcopy_cmd, capture_output=True, text=True, timeout=settings.TRANSFER_TIMEOUT_SECONDS)
+                            for src_rel, dest_json in json_pairs:
+                                downloaded = Path(json_tmp_dir) / src_rel
+                                if downloaded.is_file():
+                                    dest_json.parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copy2(str(downloaded), str(dest_json))
+                        finally:
+                            try:
+                                os.unlink(jlist_path)
+                            except OSError:
+                                pass
 
             # Verify only the exact manifest entries; no recursive lsjson listing is needed.
             if len(manifest_items) != len(items):

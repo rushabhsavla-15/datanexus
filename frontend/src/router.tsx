@@ -12,6 +12,7 @@ import { DatasetDetailPage } from '@/pages/annotation/DatasetDetailPage'
 import { AssignmentsPage } from '@/pages/annotation/AssignmentsPage'
 import { AssignmentNewPage } from '@/pages/annotation/AssignmentNewPage'
 import { AssignmentDetailPage } from '@/pages/annotation/AssignmentDetailPage'
+import { ManualAssignmentsPage } from '@/pages/annotation/ManualAssignmentsPage'
 import { ReviewPage } from '@/pages/annotation/ReviewPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
 import { ProjectsPage } from '@/pages/projects/ProjectsPage'
@@ -37,6 +38,7 @@ export const router = createBrowserRouter([
       { path: 'projects', element: <ProjectsPage /> },
       { path: 'projects/new', element: <ProjectNewPage /> },
       { path: 'projects/:projectId', element: <ProjectDetailPage /> },
+      { path: 'manual-assignments', element: <ManualAssignmentsPage /> },
       { path: 'team', element: <TeamPage /> },
       { path: 'activity', element: <ActivityPage /> },
       { path: 'reports', element: <ReportsPage /> },

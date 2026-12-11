@@ -1,4 +1,5 @@
 import { apiFetch } from './client'
+import { getApiKey } from '@/lib/apiKey'
 
 export interface Dataset {
   id: number
@@ -140,6 +141,97 @@ export interface HandoffResult {
 // API Methods
 // ==========================================
 
+export interface AnnotationOverviewAssignment {
+  id: number
+  directory_scope?: string | null
+  scope_type: string
+  annotator_id: number
+  annotator_username: string
+  allocated_count: number
+  completed_count: number
+  progress_percent: number
+  status: string
+  created_at: string
+}
+
+export interface AnnotationOverviewProject {
+  id: number
+  project_id?: string | null
+  title: string
+  name: string
+  description?: string | null
+  assigned_under: string
+  project_status: string
+  remote_name: string
+  remote_path: string
+  catalog_state: string
+  created_at: string
+  total_images: number
+  available_images: number
+  assigned_images: number
+  completed_images: number
+  progress_percent: number
+  assignment_count: number
+  pending_completion_count: number
+  assignments: AnnotationOverviewAssignment[]
+}
+
+export interface AnnotationOverviewStats {
+  total_projects: number
+  total_images: number
+  available_images: number
+  assigned_images: number
+  completed_images: number
+  active_assignments: number
+  verified_complete: number
+  in_progress: number
+  review_count: number
+  active_annotators: number
+}
+
+export interface PendingCompletionItem {
+  id: number
+  dataset_id: number
+  dataset_title: string
+  annotator_id: number
+  annotator_username: string
+  allocated_count: number
+  directory_scope?: string | null
+  scope_type: string
+  created_at: string
+}
+
+export interface AnnotationOverviewResponse {
+  stats: AnnotationOverviewStats
+  projects: AnnotationOverviewProject[]
+  pending_completions: PendingCompletionItem[]
+  default_remote: string
+}
+
+export interface AnnotationNasBrowseResult {
+  status: string
+  remote?: string
+  current_path: string
+  parent_path?: string | null
+  directories: Array<{ name: string; relative_path: string; mod_time?: string }>
+  images: Array<{ name: string; relative_path: string; size?: number; mod_time?: string }>
+  error?: string
+}
+
+export interface AnnotationNasSummaryResult {
+  status: string
+  path?: string
+  total_files?: number
+  image_count?: number
+  direct_image_count?: number
+  recursive_image_count?: number
+  error?: string
+}
+
+export async function getAnnotationOverview(): Promise<AnnotationOverviewResponse> {
+  return apiFetch<AnnotationOverviewResponse>('/api/v1/annotation/datasets/overview')
+}
+
 export async function listDatasets(): Promise<Dataset[]> {
   return apiFetch<Dataset[]>('/api/v1/annotation/datasets')
 }
@@ -152,12 +244,42 @@ export async function createDataset(payload: {
   name: string
   title?: string
   description?: string
+  assigned_under?: string
+  project_status?: string
   remote_name?: string
   remote_path: string
+  auto_scan?: boolean
 }): Promise<Dataset> {
   return apiFetch<Dataset>('/api/v1/annotation/datasets', {
     method: 'POST',
     body: payload,
+  })
+}
+
+export async function deleteDataset(datasetId: number): Promise<{ message: string }> {
+  return apiFetch<{ message: string }>(`/api/v1/annotation/datasets/${datasetId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function browseAnnotationNas(path = '', remote?: string): Promise<AnnotationNasBrowseResult> {
+  return apiFetch<AnnotationNasBrowseResult>('/api/v1/annotation/nas/browse', {
+    query: {
+      path,
+      ...(remote ? { remote } : {}),
+    },
+  })
+}
+
+export async function getAnnotationNasDirectorySummary(
+  path = '',
+  remote?: string
+): Promise<AnnotationNasSummaryResult> {
+  return apiFetch<AnnotationNasSummaryResult>('/api/v1/annotation/nas/directory-summary', {
+    query: {
+      path,
+      ...(remote ? { remote } : {}),
+    },
   })
 }
 
@@ -222,8 +344,15 @@ export async function getAssignmentItemAnnotation(
 
 export async function fetchAssignmentImageBlobUrl(assignmentId: number, fileId: number): Promise<string> {
   const token = localStorage.getItem('nas_token') || ''
+  const headers: Record<string, string> = {
+    'X-API-Key': getApiKey(),
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
   const resp = await fetch(`/api/v1/annotation/assignments/${assignmentId}/images/${fileId}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: 'include',
+    headers,
   })
   if (!resp.ok) {
     throw new Error(`Failed to load image (HTTP ${resp.status})`)

@@ -17,10 +17,172 @@ from app.annotation.models import (
     AuditEvent,
 )
 from app.annotation.schemas import DatasetCreate, DatasetOut, DatasetDirectoryOut, DatasetFileOut
+from app.annotation.config import settings
 from app.annotation.dependencies import require_role
 from app.annotation.assignment_service import restore_and_cleanup_dataset
 
 router = APIRouter(prefix="/datasets", tags=["Datasets & Catalog"])
+
+
+@router.get("/overview")
+def get_datasets_overview(
+    current_user: User = Depends(require_role(["ADMIN", "MANAGER"])),
+    db: Session = Depends(get_db),
+):
+    """Return aggregated annotation metrics, per-dataset summaries with assignments, and pending approvals."""
+    total_projects = db.query(Dataset).count()
+    total_images = db.query(DatasetFile).filter(DatasetFile.category == "IMAGE").count()
+    assigned_images = db.query(ActiveImageClaim).count()
+    completed_states = [
+        "VERIFIED_COMPLETE",
+        "COMPLETED",
+        "SUBMITTED",
+        "UPLOAD_PENDING",
+        "BACKGROUND_DECLARED",
+        "BACKGROUND_REVIEW",
+        "BACKGROUND_APPROVED",
+    ]
+    completed_images = (
+        db.query(AssignmentItem).filter(AssignmentItem.item_state.in_(completed_states)).count()
+    )
+    available_images = max(0, total_images - assigned_images - completed_images)
+
+    stats = {
+        "total_projects": total_projects,
+        "total_images": total_images,
+        "available_images": available_images,
+        "assigned_images": assigned_images,
+        "completed_images": completed_images,
+        "active_assignments": db.query(Assignment)
+        .filter(Assignment.status.in_(["READY", "IN_PROGRESS", "PREPARING"]))
+        .count(),
+        "verified_complete": completed_images,
+        "in_progress": db.query(AssignmentItem)
+        .filter(AssignmentItem.item_state.in_(["PENDING", "DOWNLOADING", "ANNOTATING"]))
+        .count(),
+        "review_count": db.query(AssignmentItem)
+        .filter(AssignmentItem.item_state.in_(["FAILED", "CONFLICT"]))
+        .count(),
+        "active_annotators": db.query(User)
+        .filter(User.role == "ANNOTATOR", User.is_active.is_(True))
+        .count(),
+    }
+
+    users_map = {u.id: u.username for u in db.query(User).all()}
+    datasets = db.query(Dataset).order_by(Dataset.id.desc()).all()
+
+    projects = []
+    for ds in datasets:
+        ds_total = (
+            db.query(DatasetFile)
+            .filter(DatasetFile.dataset_id == ds.id, DatasetFile.category == "IMAGE")
+            .count()
+        )
+        ds_assigned = (
+            db.query(func.count(ActiveImageClaim.file_id))
+            .join(DatasetFile, ActiveImageClaim.file_id == DatasetFile.id)
+            .filter(DatasetFile.dataset_id == ds.id)
+            .scalar()
+            or 0
+        )
+        ds_completed = (
+            db.query(func.count(AssignmentItem.id))
+            .join(DatasetFile, AssignmentItem.file_id == DatasetFile.id)
+            .filter(
+                DatasetFile.dataset_id == ds.id,
+                AssignmentItem.item_state.in_(completed_states),
+            )
+            .scalar()
+            or 0
+        )
+        ds_available = max(0, ds_total - ds_assigned - ds_completed)
+        progress = int((ds_completed / ds_total) * 100) if ds_total > 0 else 0
+
+        project_assignments = []
+        for a in ds.assignments:
+            comp_cnt = (
+                db.query(func.count(AssignmentItem.id))
+                .filter(
+                    AssignmentItem.assignment_id == a.id,
+                    AssignmentItem.item_state.in_(completed_states),
+                )
+                .scalar()
+                or 0
+            )
+            a_progress = int((comp_cnt / a.allocated_count) * 100) if a.allocated_count > 0 else 0
+            project_assignments.append(
+                {
+                    "id": a.id,
+                    "directory_scope": a.directory_scope,
+                    "scope_type": a.scope_type,
+                    "annotator_id": a.annotator_id,
+                    "annotator_username": users_map.get(a.annotator_id, f"User #{a.annotator_id}"),
+                    "allocated_count": a.allocated_count,
+                    "completed_count": comp_cnt,
+                    "progress_percent": a_progress,
+                    "status": a.status,
+                    "created_at": a.created_at,
+                }
+            )
+
+        pending_count = sum(
+            1 for a in ds.assignments if a.status in ("SUBMITTED_FOR_REVIEW", "COMPLETION_REQUESTED")
+        )
+        is_fully_completed = bool(progress == 100 and ds_total > 0 and ds_available == 0)
+        proj_status = "COMPLETED" if is_fully_completed else (ds.project_status or "ACTIVE")
+
+        projects.append(
+            {
+                "id": ds.id,
+                "project_id": str(ds.project_id) if ds.project_id else None,
+                "title": ds.title or ds.name.replace("_", " ").title(),
+                "name": ds.name,
+                "description": ds.description,
+                "assigned_under": ds.assigned_under or "admin",
+                "project_status": proj_status,
+                "remote_name": ds.remote_name,
+                "remote_path": ds.remote_path,
+                "catalog_state": ds.catalog_state,
+                "created_at": ds.created_at,
+                "total_images": ds_total,
+                "available_images": ds_available,
+                "assigned_images": ds_assigned,
+                "completed_images": ds_completed,
+                "progress_percent": progress,
+                "assignment_count": len(project_assignments),
+                "pending_completion_count": pending_count,
+                "assignments": project_assignments,
+            }
+        )
+
+    pending_completions_rows = (
+        db.query(Assignment)
+        .filter(Assignment.status.in_(["SUBMITTED_FOR_REVIEW", "COMPLETION_REQUESTED"]))
+        .order_by(Assignment.updated_at.desc())
+        .all()
+    )
+    ds_map = {d.id: d.title or d.name for d in datasets}
+    pending_completions = [
+        {
+            "id": a.id,
+            "dataset_id": a.dataset_id,
+            "dataset_title": ds_map.get(a.dataset_id, f"Dataset #{a.dataset_id}"),
+            "annotator_id": a.annotator_id,
+            "annotator_username": users_map.get(a.annotator_id, f"User #{a.annotator_id}"),
+            "allocated_count": a.allocated_count,
+            "directory_scope": a.directory_scope,
+            "scope_type": a.scope_type,
+            "created_at": a.created_at,
+        }
+        for a in pending_completions_rows
+    ]
+
+    return {
+        "stats": stats,
+        "projects": projects,
+        "pending_completions": pending_completions,
+        "default_remote": settings.DEFAULT_REMOTE_NAME,
+    }
 
 
 @router.get("", response_model=List[DatasetOut])
@@ -41,25 +203,40 @@ def register_dataset(
     if existing:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Dataset name already exists")
 
+    remote_name = (req.remote_name or "").strip() or settings.DEFAULT_REMOTE_NAME
+    remote_path = req.remote_path.strip()
+
     ds = Dataset(
-        name=req.name,
-        remote_name=req.remote_name,
-        remote_path=req.remote_path,
-        catalog_state="IDLE",
+        title=(req.title or "").strip() or req.name.replace("_", " ").title(),
+        name=req.name.strip(),
+        description=(req.description or "").strip() or None,
+        assigned_under=(req.assigned_under or "").strip() or current_user.username,
+        project_status=(req.project_status or "ACTIVE").strip(),
+        remote_name=remote_name,
+        remote_path=remote_path,
+        catalog_state="SCANNING" if req.auto_scan else "IDLE",
     )
     db.add(ds)
-    db.commit()
-    db.refresh(ds)
+    db.flush()
+
+    if req.auto_scan:
+        job = SyncJob(
+            job_type="CATALOG_SCAN",
+            status="QUEUED",
+            payload={"dataset_id": ds.id},
+        )
+        db.add(job)
 
     audit = AuditEvent(
         user_id=current_user.id,
         action="DATASET_REGISTERED",
         resource_type="dataset",
         resource_id=str(ds.id),
-        details={"name": ds.name, "remote_path": ds.remote_path},
+        details={"name": ds.name, "remote_path": ds.remote_path, "auto_scan": req.auto_scan},
     )
     db.add(audit)
     db.commit()
+    db.refresh(ds)
     return ds
 
 

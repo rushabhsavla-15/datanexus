@@ -29,13 +29,88 @@ def obscure_password(password: str, rclone_bin: str = "rclone") -> str:
     return password
 
 
+def _sync_rclone_from_db_nas() -> bool:
+    """Sync rclone.conf from Settings NasConfigService stored in PostgreSQL."""
+    try:
+        from app.db.session import SessionLocal
+        from app.curation.services.nas_config_service import NasConfigService
+
+        db = SessionLocal()
+        try:
+            svc = NasConfigService(db)
+            cfg = svc.get()
+            if cfg is None:
+                return False
+            params = svc.params_for(cfg)
+        finally:
+            db.close()
+
+        proto = (params.protocol or "sftp").lower()
+        if proto not in ("sftp", "smb", "webdav"):
+            return False
+
+        config_path = Path(settings.RCLONE_CONFIG_PATH)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        obscured_pass = obscure_password(params.password, settings.RCLONE_BIN) if params.password else ""
+        port = params.port or (22 if proto == "sftp" else 445 if proto == "smb" else 80)
+
+        def _build_section(section_name: str) -> List[str]:
+            sec = [f"[{section_name}]", f"type = {proto}"]
+            if proto == "sftp":
+                if params.host:
+                    sec.append(f"host = {params.host}")
+                sec.append(f"port = {port}")
+                if params.username:
+                    sec.append(f"user = {params.username}")
+                if obscured_pass:
+                    sec.append(f"pass = {obscured_pass}")
+                sec.extend(["shell_type = unix", "md5sum_command = none", "sha1sum_command = none"])
+            elif proto == "smb":
+                if params.host:
+                    sec.append(f"host = {params.host}")
+                sec.append(f"port = {port}")
+                if params.username:
+                    sec.append(f"user = {params.username}")
+                if obscured_pass:
+                    sec.append(f"pass = {obscured_pass}")
+            elif proto == "webdav":
+                sec.append(f"url = http://{params.host}:{port}")
+                sec.append("vendor = other")
+                if params.username:
+                    sec.append(f"user = {params.username}")
+                if obscured_pass:
+                    sec.append(f"pass = {obscured_pass}")
+            return sec
+
+        remote_names = []
+        for rn in (settings.DEFAULT_REMOTE_NAME, f"{settings.DEFAULT_REMOTE_NAME}_restore", "annotation_nas", "annotation_nas_restore"):
+            if rn not in remote_names:
+                remote_names.append(rn)
+
+        all_lines: List[str] = []
+        for idx, rn in enumerate(remote_names):
+            if idx > 0:
+                all_lines.append("")
+            all_lines.extend(_build_section(rn))
+
+        config_path.write_text("\n".join(all_lines) + "\n")
+        os.chmod(config_path, 0o600)
+        logger.info(f"Synchronized Rclone config from Settings DB NAS ({proto}://{params.host}:{port})")
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not sync Rclone config from DB NAS: {exc}")
+        return False
+
+
 def sync_rclone_config_from_env():
     """
     If NAS credentials (NAS_HOST, NAS_USER, etc.) are provided in environment / .env,
     automatically generate and write the corresponding [annotation_nas] configuration
-    into secrets/rclone.conf with mode 600.
+    into secrets/rclone.conf with mode 600. Otherwise, sync from Settings DB NAS config.
     """
     if not settings.NAS_HOST and settings.NAS_STORAGE_TYPE != "local":
+        _sync_rclone_from_db_nas()
         return
 
     config_path = Path(settings.RCLONE_CONFIG_PATH)
