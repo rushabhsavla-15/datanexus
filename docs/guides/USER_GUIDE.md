@@ -105,11 +105,11 @@ Each project provides a dedicated workspace divided into 6 lifecycle tabs:
 
 ## 5. Annotator Desktop Workflow
 
-The standalone Python annotator application (`desktop-app/` / `local-app/`) operates seamlessly against port `8080`:
+The desktop annotator client lives in [local-app](../../local-app) and connects to the gateway on host port `8083` with the default Compose configuration.
 
 1. **Launch Desktop App:**
    ```bash
-   python local-app/desktop_app.py --server http://localhost:8080
+   SERVER_URL=http://localhost:8083 python local-app/desktop_app.py
    ```
 2. **Login:** Log in with assigned annotator credentials.
 3. **Pull Assigned Batch:**

@@ -11,9 +11,10 @@ echo "Checking Unified Platform health..."
 RETRIES=30
 DELAY=2
 
-echo -n "Waiting for Gateway (http://localhost:8080/health)..."
+GATEWAY_HEALTH_URL="http://localhost:8082/health"
+echo -n "Waiting for Gateway ($GATEWAY_HEALTH_URL)..."
 for i in $(seq 1 $RETRIES); do
-    if curl -s -f http://localhost:8080/health > /dev/null 2>&1; then
+    if curl -s -f "$GATEWAY_HEALTH_URL" > /dev/null 2>&1; then
         echo " OK!"
         break
     fi

@@ -33,13 +33,13 @@ build/
 
 # Storage and large binaries
 *.png
-!/artifacts/reporting/reports-*.png
 *.jpg
 *.jpeg
 uv
 nas_data/
 work_data/
 backups/
+/artifacts/
 logs/
 scratch/
 *.dump
@@ -52,24 +52,14 @@ model_cache/
 # Legacy extracted audit directories
 admin-web/
 data_sourcing_automation/
-/desktop-app/*
+/desktop-app/
 /local-app/*
-!/desktop-app/desktop_app.py
 !/local-app/desktop_app.py
-!/desktop-app/annotator_agent/
 !/local-app/annotator_agent/
-/desktop-app/annotator_agent/*
 /local-app/annotator_agent/*
-!/desktop-app/annotator_agent/activity.py
-!/desktop-app/annotator_agent/agent.py
-!/desktop-app/annotator_agent/api_client.py
-!/desktop-app/annotator_agent/__init__.py
-!/desktop-app/annotator_agent/local_cache.py
-!/desktop-app/requirements_agent.txt
 !/local-app/annotator_agent/activity.py
 !/local-app/annotator_agent/agent.py
 !/local-app/annotator_agent/api_client.py
 !/local-app/annotator_agent/__init__.py
 !/local-app/annotator_agent/local_cache.py
 !/local-app/requirements_agent.txt
-

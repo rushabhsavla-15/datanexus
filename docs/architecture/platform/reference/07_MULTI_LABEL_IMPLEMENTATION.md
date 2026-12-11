@@ -51,8 +51,8 @@ flowchart LR
 4. `backend/app/handoff/auto_annotate.py`
 5. `backend/app/project/export_engine.py`
 6. `backend/tests/test_multi_label_pipeline.py` (new)
-7. `project_documentation/06_MULTI_LABEL_GAP_ANALYSIS.md` (new)
-8. `project_documentation/07_MULTI_LABEL_IMPLEMENTATION.md` (new)
+7. [Multi-label gap analysis](06_MULTI_LABEL_GAP_ANALYSIS.md) (new)
+8. `docs/architecture/platform/reference/07_MULTI_LABEL_IMPLEMENTATION.md` (new)
 
 ## 16. Database Migrations
 - Current Alembic head verified inside `unified_api`: `0003_project_centric_refactor (head)`. No new migration required.

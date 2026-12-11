@@ -20,7 +20,7 @@
 - **Operating System:** Linux (Ubuntu 22.04 LTS / Debian 12 recommended).
 - **Docker & Docker Compose:** Docker Engine 26.0+ with Docker Compose V2 plugin.
 - **NVIDIA Container Toolkit:** `nvidia-container-toolkit` installed and configured for GPU worker container access.
-- **Node.js & npm:** Node.js 20+ (for frontend client building).
+- **Node.js & npm:** Node.js 22.12+ (for frontend client building).
 - **Python:** Python 3.13+ with `uv` package manager.
 
 ---
@@ -86,13 +86,10 @@ BOOTSTRAP_ANNOTATOR_PASSWORD=AnnotatorSecret123!
 ### 3.1 Initial Setup & Build
 1. **Build the Frontend SPA:**
    ```bash
-   cd /home/easemyai/Testing/unified_platform/frontend
-   npm install
-   npm run build
+   (cd frontend && npm ci && npm run build)
    ```
 2. **Build Docker Microservices:**
    ```bash
-   cd /home/easemyai/Testing/unified_platform
    docker compose build
    ```
 
@@ -112,9 +109,9 @@ Probe all service endpoints and background workers:
 bash scripts/health.sh
 ```
 Or query the HTTP endpoints directly:
-- **Port 80 (Gateway Web & API):** `curl -f http://localhost/health`
-- **Port 8080 (Desktop Compatibility):** `curl -f http://localhost:8080/health`
-- **Port 8081 (Direct UI Gateway):** `curl -f http://localhost:8081/health`
+- **Port 8082 (Gateway Web & API):** `curl -f http://localhost:8082/health`
+- **Port 8083 (Desktop Compatibility):** `curl -f http://localhost:8083/health`
+- **Port 8084 (Additional Gateway Port):** `curl -f http://localhost:8084/health`
 - **Celery Flower Dashboard:** `http://localhost:5555/flower/`
 
 ### 3.4 Stopping & Restarting the Platform
@@ -137,7 +134,7 @@ DataNexus is engineered for complete isolation, allowing concurrent operation al
 |---|---|---|
 | **PostgreSQL Database** | `localhost:5436` | `localhost:5437` |
 | **Redis Cache / Broker** | `localhost:6378` | `localhost:6380` |
-| **HTTP Gateway / Web UI** | `localhost:80`, `8080`, `8081` | `localhost:3001`, `localhost:8082` |
+| **HTTP Gateway / Web UI** | `localhost:8082`, `8083`, `8084` | `localhost:3001`, `localhost:8082` |
 | **FastAPI Backend (Direct)** | `unified_api:8000` (Internal) | `localhost:8010` |
 | **Celery Flower Dashboard** | `localhost:5555` | `localhost:5556` |
 | **Docker Bridge Network** | `unified_net` | `data_v3_net` |
@@ -152,7 +149,7 @@ The desktop annotator client runs directly on annotator workstations:
 
 ### 5.1 Workstation Installation
 ```bash
-cd /home/easemyai/Testing/unified_platform/local-app
+cd local-app
 pip install -r requirements_agent.txt
 ```
 
@@ -160,7 +157,7 @@ pip install -r requirements_agent.txt
 ```bash
 python3 desktop_app.py
 ```
-- In the connection dialog, configure `SERVER_URL`: `http://<SERVER_IP>:8080` (or `http://localhost:8080` for local testing).
+- In the connection dialog, configure `SERVER_URL`: `http://<SERVER_IP>:8083` (or `http://localhost:8083` for local testing).
 - Log in using your assigned annotator credentials (e.g. `annotator` / `AnnotatorSecret123!`).
 - The application will automatically synchronize assigned batches, launch X-AnyLabeling, and upload completed label files.
 

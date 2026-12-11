@@ -1,18 +1,15 @@
-"""Verify offline revision capture in both workstation distributions."""
+"""Verify offline revision capture in the desktop client."""
 
 import importlib.util
 import json
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("distribution", ["local-app", "desktop-app"])
-def test_offline_activity_outbox(tmp_path, distribution):
+def test_offline_activity_outbox(tmp_path):
     spec = importlib.util.spec_from_file_location(
-        "workstation_activity", ROOT / distribution / "annotator_agent" / "activity.py"
+        "workstation_activity", ROOT / "local-app" / "annotator_agent" / "activity.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
