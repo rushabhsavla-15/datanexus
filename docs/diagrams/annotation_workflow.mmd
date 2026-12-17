@@ -1,0 +1,24 @@
+sequenceDiagram
+    participant Admin
+    participant Server as Assignment API
+    participant DB as PostgreSQL
+    participant Stage as Sync worker
+    participant Agent as Local App
+    participant Editor as X-AnyLabeling
+    Admin->>Server: Allocate eligible images
+    Server->>DB: Claim files and queue PREPARE_ASSIGNMENT
+    Stage->>DB: Claim prepare job
+    Stage->>Stage: Verify media and build workspace manifest
+    Stage->>DB: Mark assignment ready
+    Agent->>Server: Fetch manifest and download batch
+    Agent->>Editor: Start with ROOT/current
+    Editor-->>Agent: Save sidecars in the same folder
+    Agent->>Server: Upload labels and submit work
+    Server->>DB: Record submissions
+    Admin->>Server: Review item
+    alt Accepted or dumped
+        Server->>DB: Record disposition and audit event
+    else Returned for rework
+        Server->>DB: Update work generation and review state
+        Agent->>Server: Fetch refreshed assignment
+    end

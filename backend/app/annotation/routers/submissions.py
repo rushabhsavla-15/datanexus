@@ -29,6 +29,22 @@ from app.annotation.config import settings
 router = APIRouter(prefix="/submissions", tags=["Submissions & Validation"])
 
 
+def _is_resubmission(db: Session, item: AssignmentItem) -> bool:
+    st = (item.item_state or "").upper()
+    if st in ("REJECTED", "RE_SUBMITTED") or (st == "ANNOTATING" and bool((item.error or "").strip())):
+        return True
+    return (
+        db.query(AnnotationSubmission.id)
+        .filter(
+            AnnotationSubmission.assignment_id == item.assignment_id,
+            AnnotationSubmission.file_id == item.file_id,
+            AnnotationSubmission.validation_state == "REJECTED",
+        )
+        .first()
+        is not None
+    )
+
+
 @router.post("", response_model=AnnotationSubmissionOut)
 def submit_annotation(
     req: AnnotationSubmissionRequest,
@@ -106,7 +122,7 @@ def submit_annotation(
     db.flush()
 
     if valid:
-        item.item_state = "UPLOAD_PENDING"
+        item.item_state = "RE_SUBMITTED" if _is_resubmission(db, item) else "UPLOAD_PENDING"
         item.error = None
         # Enqueue background upload & remote verify job
         upload_job = SyncJob(
@@ -193,7 +209,7 @@ def submit_annotations_bulk(
             # If the item was previously rejected and the annotator re-submitted identical content,
             # allow it to enter review again without touching finalized items.
             if (item.item_state or "").upper() in ("PENDING", "DOWNLOADING", "ANNOTATING", "REJECTED", "FAILED"):
-                item.item_state = "UPLOAD_PENDING"
+                item.item_state = "RE_SUBMITTED" if _is_resubmission(db, item) else "UPLOAD_PENDING"
                 item.error = None
                 submitted_sub_ids.append(existing.id)
             else:
@@ -223,7 +239,7 @@ def submit_annotations_bulk(
         db.add(sub)
         db.flush()
 
-        item.item_state = "UPLOAD_PENDING"
+        item.item_state = "RE_SUBMITTED" if _is_resubmission(db, item) else "UPLOAD_PENDING"
         item.error = None
         submitted_sub_ids.append(sub.id)
 
@@ -292,7 +308,7 @@ def declare_background_image(
         approval_state="PENDING_ASSIGNMENT_APPROVAL",
     )
     db.add(decl)
-    item.item_state = "BACKGROUND_DECLARED"
+    item.item_state = "RE_SUBMITTED" if _is_resubmission(db, item) else "BACKGROUND_DECLARED"
     item.error = None
     db.commit()
     return {"message": "Background declaration recorded as part of assignment.", "declaration_id": decl.id}
@@ -334,7 +350,7 @@ def declare_bulk_background(
                 approval_state="PENDING_ASSIGNMENT_APPROVAL",
             )
             db.add(decl)
-        item.item_state = "BACKGROUND_DECLARED"
+        item.item_state = "RE_SUBMITTED" if _is_resubmission(db, item) else "BACKGROUND_DECLARED"
         item.error = None
         declared_count += 1
 
@@ -529,13 +545,13 @@ def get_review_summary(
             sc["completed"] += 1
         elif st == "REJECTED":
             sc["rejected"] += 1
-        elif st in ("SUBMITTED", "UPLOAD_PENDING", "BACKGROUND_DECLARED"):
+        elif st in ("SUBMITTED", "UPLOAD_PENDING", "BACKGROUND_DECLARED", "RE_SUBMITTED"):
             sc["pending_review"] += 1
             sc["completed"] += 1
 
         if state_filter and st != state_filter.upper():
             continue
-        if not state_filter and st not in ("SUBMITTED", "UPLOAD_PENDING", "REJECTED", "VERIFIED_COMPLETE", "COMPLETED", "BACKGROUND_DECLARED"):
+        if not state_filter and st not in ("SUBMITTED", "UPLOAD_PENDING", "REJECTED", "VERIFIED_COMPLETE", "COMPLETED", "BACKGROUND_DECLARED", "RE_SUBMITTED"):
             continue
 
         a = assign_map[itm.assignment_id]
@@ -951,10 +967,8 @@ def decide_item_review(
             except Exception as exc:
                 logger.warning(f"Consolidation warning for assignment {assignment.id}: {exc}")
         else:
-            # Automatically dispatch rejected items back to the original annotator
-            assignment.status = "READY"
-            assignment.lease_generation = (assignment.lease_generation or 1) + 1
-            rework_dispatched = True
+            # Keep rejected items in REJECTED state until admin explicitly clicks "Send Back to Annotator"
+            assignment.status = "IN_PROGRESS"
     elif not is_accept and not is_dump:
         assignment.status = "IN_PROGRESS"
 

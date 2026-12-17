@@ -943,8 +943,9 @@ def trim_excess_batch_assets(batch_id: str | uuid.UUID, db: Session | None = Non
     b_uuid = uuid.UUID(str(batch_id))
 
     def _execute(session: Session) -> int:
-        from sqlalchemy import select
+        from sqlalchemy import func, select
         from app.curation.db.models.image_batch import ImageBatch
+        from app.curation.db.models.job import Job
         from app.curation.db.repositories.image_batch_repository import ImageBatchRepository
         from app.curation.domain.enums import ASSET_ACCEPTED_STATUSES, BatchStatus
 
@@ -961,10 +962,47 @@ def trim_excess_batch_assets(batch_id: str | uuid.UUID, db: Session | None = Non
         if len(batch_assets) <= target:
             return 0
 
-        # Sort descending by quality so the best batch.target_image_count are retained
-        sorted_assets = sorted(batch_assets, key=_asset_quality_sort_key, reverse=True)
-        retained = sorted_assets[:target]
-        surplus = sorted_assets[target:]
+        # Keep already-uploaded NAS assets in this batch first so we never unbatch/trim nas:// assets
+        already_uploaded = [a for a in batch_assets if (a.nas_path or "").startswith("nas://")]
+        local_candidates = [a for a in batch_assets if not (a.nas_path or "").startswith("nas://")]
+        local_sorted = sorted(local_candidates, key=_asset_quality_sort_key, reverse=True)
+        slots_left = max(0, target - len(already_uploaded))
+        retained = already_uploaded + local_sorted[:slots_left]
+        surplus = local_sorted[slots_left:]
+        if not surplus:
+            return 0
+
+        job = session.get(Job, batch.job_id)
+        job_target = (job.target_count or 0) if job else 0
+        other_batches_accepted = (
+            session.execute(
+                select(func.count(Asset.id)).where(
+                    Asset.job_id == batch.job_id,
+                    Asset.batch_id.is_not(None),
+                    Asset.batch_id != b_uuid,
+                    Asset.status.in_(list(ASSET_ACCEPTED_STATUSES)),
+                )
+            ).scalar()
+            or 0
+        )
+        job_needs_more = job_target <= 0 or (other_batches_accepted + len(retained)) < job_target
+
+        if job_needs_more:
+            # Roll excess local assets over to the next batch instead of deleting them as SURPLUS.
+            for asset in surplus:
+                asset.batch_id = None
+                if asset.status == AssetStatus.READY_FOR_UPLOAD:
+                    asset.status = AssetStatus.RELEVANCE_PASSED
+            session.flush()
+            batch_repo = ImageBatchRepository(session)
+            batch_repo.reconcile_batch_counters(b_uuid)
+            reconcile(session, batch.job_id)
+            session.commit()
+            logger.info(
+                f"Batch {batch_id}: Rolled over {len(surplus)} excess asset(s) to next batch "
+                f"({len(retained)}/{target}; job still needs {max(0, job_target - other_batches_accepted - len(retained))})"
+            )
+            return len(surplus)
 
         asset_repo = AssetRepository(session)
         for asset in surplus:
@@ -996,8 +1034,8 @@ def trim_excess_batch_assets(batch_id: str | uuid.UUID, db: Session | None = Non
     bind=True,
     name="app.curation.tasks.filtering_tasks.auto_annotate_dataset_task",
     queue="filtering",
-    soft_time_limit=1800,
-    time_limit=2100,
+    soft_time_limit=None,
+    time_limit=None,
 )
 def auto_annotate_dataset_task(self, job_id_str: str, dataset_id: int):
     """Executes SAM 3 auto-annotation and catalog population on GPU."""

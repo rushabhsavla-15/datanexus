@@ -58,6 +58,7 @@ celery_app.conf.update(
         "app.tasks.filtering_tasks.*": {"queue": "filtering"},
         "app.curation.tasks.export_tasks.*": {"queue": "export"},
         "app.tasks.export_tasks.*": {"queue": "export"},
+        "app.tasks.batch_orchestration.process_active_batch": {"queue": "batch_processing"},
         "app.curation.tasks.batch_orchestration.*": {"queue": "orchestration"},
         "app.tasks.batch_orchestration.*": {"queue": "orchestration"},
         "app.curation.tasks.nas_tasks.*": {"queue": "standardize"},

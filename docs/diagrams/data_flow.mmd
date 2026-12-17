@@ -1,0 +1,26 @@
+sequenceDiagram
+    participant UI as Admin web app
+    participant API as FastAPI
+    participant DB as PostgreSQL
+    participant Q as Redis and Celery
+    participant Worker as Collection worker
+    participant Disk as NAS or server disk
+    participant Sync as Sync worker
+    participant Client as Desktop agent
+    participant Editor as X-AnyLabeling
+    UI->>API: Create project and collection run
+    API->>DB: Store project, job and source state
+    API->>Q: Dispatch source tasks
+    Q->>Worker: Discover and ingest candidates
+    Worker->>Disk: Store accepted media and sidecars
+    Worker->>DB: Record asset and prepared catalog state
+    UI->>API: Allocate an annotation batch
+    API->>DB: Record assignments, claims and sync job
+    Sync->>DB: Claim the synchronization job
+    Sync->>Disk: Prepare workspace and controller cache
+    Client->>API: Request assignment and download files
+    API-->>Client: Deliver manifest and media
+    Client->>Editor: Open downloaded workspace
+    Editor-->>Client: Save annotation JSON to local disk
+    Client->>API: Submit sidecar and lease information
+    API->>DB: Record submission and review state

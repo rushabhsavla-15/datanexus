@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 import uuid
 from typing import Optional
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -28,7 +28,6 @@ class DatasetSource(Base):
         BigInteger,
         ForeignKey("annotation.datasets.id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
         index=True,
     )
     job_id: Mapped[uuid.UUID] = mapped_column(
@@ -37,6 +36,7 @@ class DatasetSource(Base):
         nullable=False,
         index=True,
     )
+    preparation_status: Mapped[str] = mapped_column(String(16), nullable=False, default="QUEUED")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     created_by: Mapped[Optional[int]] = mapped_column(
         BigInteger,

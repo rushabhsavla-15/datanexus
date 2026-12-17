@@ -4,6 +4,8 @@ import { toast } from 'sonner'
 import { NasStatusPill } from '@/components/nas/NasStatusPill'
 import { useAuth } from '@/lib/auth'
 import { useTheme } from '@/theme/redxColors'
+import { MobileNavigation } from '@/components/layout/Sidebar'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { listAssignments } from '@/api/annotation'
@@ -34,7 +36,6 @@ export function Topbar({ title, left, right }: { title: string; left?: ReactNode
   const [notifOpen, setNotifOpen] = useState(false)
   const [notifications, setNotifications] = useState<PendingBatchNotif[]>([])
   const [loadingNotif, setLoadingNotif] = useState(false)
-  const bellRef = useRef<HTMLDivElement>(null)
   const prevNotifsRef = useRef<Map<number, { pending_review: number; updated_at?: string | null }>>(new Map())
   const notifInitRef = useRef(false)
 
@@ -98,112 +99,100 @@ export function Topbar({ title, left, right }: { title: string; left?: ReactNode
     return () => window.clearInterval(timer)
   }, [canReview])
 
-  useEffect(() => {
-    if (!notifOpen) return
-    const onDocClick = (e: MouseEvent) => {
-      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
-        setNotifOpen(false)
-      }
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setNotifOpen(false)
-    }
-    document.addEventListener('mousedown', onDocClick)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', onDocClick)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [notifOpen])
-
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-line-subtlest bg-bg-surface px-6">
-      <div className="flex items-center gap-3">
-        {left}
-        <h1 className="text-base font-semibold whitespace-nowrap text-txt">{title}</h1>
+    <header data-app-header className="flex min-h-14 min-w-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-line-subtlest bg-bg-surface px-[var(--page-gutter)] py-2">
+      {left && (
+        <div className="order-last flex min-w-0 max-w-full flex-wrap items-center gap-2 [&>div]:flex-wrap lg:order-first">
+          {left}
+        </div>
+      )}
+      <div className="flex min-w-0 flex-[1_1_7rem] items-center gap-2 sm:gap-3">
+        <MobileNavigation />
+        <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-txt" title={title}>{title}</h1>
       </div>
-      <div className="flex items-center gap-3">
-        {right}
+      {right && (
+        <div className="order-last flex min-w-0 max-w-full basis-full flex-wrap items-center gap-2 [&>div]:min-w-0 [&>div]:max-w-full [&>div]:flex-wrap xl:order-none xl:basis-auto">
+          {right}
+        </div>
+      )}
+      <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
         <NasStatusPill />
         {canReview && (
-          <div ref={bellRef} className="relative">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                const next = !notifOpen
-                setNotifOpen(next)
-                if (next) fetchNotifications()
-              }}
-              title="Submission Notifications"
-              aria-label="Submission Notifications"
-              className="relative size-8 p-0 text-txt-subtle hover:text-txt"
-            >
-              <BellIcon className={`size-4 ${notifications.length > 0 ? 'text-amber-500' : ''}`} />
-              {notifications.length > 0 && (
-                <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white">
-                  {notifications.length}
-                </span>
-              )}
-            </Button>
-
-            {notifOpen && (
-              <div className="absolute right-0 top-10 z-50 w-80 rounded-lg border border-line-subtlest bg-bg-surface shadow-xl">
-                <div className="flex items-center justify-between border-b border-line-subtlest px-3 py-2.5">
-                  <div>
-                    <p className="text-xs font-semibold text-txt">Submission Notifications</p>
-                    <p className="text-[11px] text-txt-subtle">
-                      {notifications.length > 0
-                        ? `${notifications.length} batch(es) awaiting review`
-                        : 'All caught up'}
-                    </p>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={fetchNotifications}
-                    disabled={loadingNotif}
-                    className="size-7 p-0"
-                    title="Refresh notifications"
-                  >
-                    <RefreshCwIcon className={`size-3.5 ${loadingNotif ? 'animate-spin' : ''}`} />
-                  </Button>
+          <Popover open={notifOpen} onOpenChange={(open) => {
+            setNotifOpen(open)
+            if (open) fetchNotifications()
+          }}>
+            <PopoverTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                title="Submission Notifications"
+                aria-label="Submission Notifications"
+                className="relative size-8 p-0 text-txt-subtle hover:text-txt"
+              >
+                <BellIcon className={`size-4 ${notifications.length > 0 ? 'text-amber-500' : ''}`} />
+                {notifications.length > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white">
+                    {notifications.length}
+                  </span>
+                )}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" collisionPadding={12} className="w-80 rounded-lg bg-bg-surface p-0 shadow-xl">
+              <div className="flex items-center justify-between border-b border-line-subtlest px-3 py-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-txt">Submission Notifications</p>
+                  <p className="text-[11px] text-txt-subtle">
+                    {notifications.length > 0
+                      ? `${notifications.length} batch(es) awaiting review`
+                      : 'All caught up'}
+                  </p>
                 </div>
-
-                <div className="max-h-72 overflow-y-auto divide-y divide-line-subtlest">
-                  {notifications.length === 0 ? (
-                    <p className="px-3 py-6 text-center text-xs text-txt-subtle">
-                      No submitted tasks waiting for review.
-                    </p>
-                  ) : (
-                    notifications.map((n) => (
-                      <Link
-                        key={n.assignment_id}
-                        to={`/annotation/assignments/${n.assignment_id}`}
-                        onClick={() => setNotifOpen(false)}
-                        className="flex items-start justify-between gap-2 px-3 py-2.5 text-xs transition-colors hover:bg-muted/60"
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <p className="font-semibold text-txt truncate">
-                            {n.annotator_username} submitted Batch #{n.assignment_id}
-                          </p>
-                          <p className="text-[11px] text-txt-subtle truncate">
-                            {n.project_name} •{' '}
-                            <span className="font-mono text-amber-500">
-                              {n.pending_review > 0 ? `${n.pending_review} to review` : `${n.image_count} images`}
-                            </span>
-                          </p>
-                        </div>
-                        <span className="mt-0.5 inline-flex items-center gap-0.5 text-[11px] font-medium text-primary shrink-0">
-                          Review <ArrowRightIcon className="size-3" />
-                        </span>
-                      </Link>
-                    ))
-                  )}
-                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={fetchNotifications}
+                  disabled={loadingNotif}
+                  className="size-7 p-0"
+                  title="Refresh notifications"
+                >
+                  <RefreshCwIcon className={`size-3.5 ${loadingNotif ? 'animate-spin' : ''}`} />
+                </Button>
               </div>
-            )}
-          </div>
+
+              <div className="max-h-72 overflow-y-auto divide-y divide-line-subtlest">
+                {notifications.length === 0 ? (
+                  <p className="px-3 py-6 text-center text-xs text-txt-subtle">
+                    No submitted tasks waiting for review.
+                  </p>
+                ) : (
+                  notifications.map((n) => (
+                    <Link
+                      key={n.assignment_id}
+                      to={`/annotation/assignments/${n.assignment_id}`}
+                      onClick={() => setNotifOpen(false)}
+                      className="flex items-start justify-between gap-2 px-3 py-2.5 text-xs transition-colors hover:bg-muted/60"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-semibold text-txt truncate">
+                          {n.annotator_username} submitted Batch #{n.assignment_id}
+                        </p>
+                        <p className="text-[11px] text-txt-subtle truncate">
+                          {n.project_name} •{' '}
+                          <span className="font-mono text-amber-500">
+                            {n.pending_review > 0 ? `${n.pending_review} to review` : `${n.image_count} images`}
+                          </span>
+                        </p>
+                      </div>
+                      <span className="mt-0.5 inline-flex items-center gap-0.5 text-[11px] font-medium text-primary shrink-0">
+                        Review <ArrowRightIcon className="size-3" />
+                      </span>
+                    </Link>
+                  ))
+                )}
+              </div>
+            </PopoverContent>
+          </Popover>
         )}
         <Button
           variant="ghost"
@@ -216,10 +205,10 @@ export function Topbar({ title, left, right }: { title: string; left?: ReactNode
           {theme === 'dark' ? <SunIcon className="size-3.5" /> : <MoonIcon className="size-3.5" />}
         </Button>
         {user ? (
-          <div className="flex items-center gap-2 border-l border-line-subtlest pl-3">
-            <div className="flex items-center gap-1.5 text-xs text-txt">
+          <div className="flex items-center gap-1 border-l border-line-subtlest pl-1 sm:gap-2 sm:pl-2">
+            <div className="hidden min-w-0 items-center gap-1.5 text-xs text-txt md:flex">
               <UserIcon className="size-3.5 text-txt-subtler" />
-              <span className="font-medium">{user.username}</span>
+              <span className="max-w-32 truncate font-medium" title={user.username}>{user.username}</span>
               <Badge variant="outline" className="text-[10px] py-0 px-1.5">
                 {user.role}
               </Badge>
@@ -228,6 +217,7 @@ export function Topbar({ title, left, right }: { title: string; left?: ReactNode
               variant="ghost"
               size="sm"
               onClick={logout}
+              aria-label="Sign Out"
               title="Sign Out"
               className="size-7 p-0"
             >

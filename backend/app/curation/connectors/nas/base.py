@@ -280,24 +280,30 @@ class NasClient(ABC):
         extensions: frozenset[str] | None = None,
         max_files: int | None = None,
         max_dirs: int | None = None,
+        max_depth: int | None = _MAX_WALK_DEPTH,
+        require_complete: bool = False,
     ) -> Iterator[RemoteFile]:
         """Yield files under `rel` in a deterministic (sorted) order. NAS
         housekeeping directories are skipped; depth is capped so a symlink loop
         on the server cannot spin forever, and `max_dirs` bounds how many
-        directories are listed so a quick probe of a huge share stays quick."""
+        directories are listed so a quick probe of a huge share stays quick.
+        A complete scan raises if a folder cannot be read or a scan limit is reached.
+        """
         stack: list[tuple[str, int]] = [(normalize_relpath(rel), 0)]
         yielded = 0
         listed = 0
         while stack:
             if max_dirs is not None and listed >= max_dirs:
+                if require_complete:
+                    raise FatalConnectorError("NAS folder scan exceeded its directory limit")
                 return
             current, depth = stack.pop()
             listed += 1
             try:
                 entries = sorted(self.list_dir(current), key=lambda e: e.name)
-            except (NasAuthError, PermissionError, OSError):
-                # An individual subdirectory may have restricted permissions (e.g. #Recycle,
-                # .Trash-1000, or admin-only folders). Skip it rather than aborting the walk.
+            except (NasAuthError, PermissionError, OSError) as exc:
+                if require_complete:
+                    raise FatalConnectorError(f"Could not read NAS directory /{current}") from exc
                 if depth == 0:
                     raise
                 continue
@@ -305,14 +311,16 @@ class NasClient(ABC):
             for entry in entries:
                 child = f"{current}/{entry.name}" if current else entry.name
                 if entry.is_dir:
-                    if recursive and depth < _MAX_WALK_DEPTH and not _is_skipped_dir(entry.name):
+                    if recursive and (max_depth is None or depth < max_depth) and not _is_skipped_dir(entry.name):
                         subdirs.append((child, depth + 1))
                     continue
                 if extensions is not None and Path(entry.name).suffix.lower() not in extensions:
                     continue
+                if require_complete and max_files is not None and yielded >= max_files:
+                    raise FatalConnectorError("NAS folder scan exceeded its file limit")
                 yield RemoteFile(path=child, size=entry.size, mtime=entry.mtime)
                 yielded += 1
-                if max_files is not None and yielded >= max_files:
+                if not require_complete and max_files is not None and yielded >= max_files:
                     return
             # reversed so the stack pops directories back in sorted order
             stack.extend(reversed(subdirs))

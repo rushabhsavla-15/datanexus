@@ -93,7 +93,7 @@ services:
     networks:
       - unified_net
 
-  worker-io:
+  worker-io: &curation_worker
     image: unified_platform-api
     container_name: unified_worker_io
     restart: unless-stopped
@@ -128,6 +128,11 @@ services:
         condition: service_healthy
     networks:
       - unified_net
+
+  worker-batch:
+    <<: *curation_worker
+    container_name: unified_worker_batch
+    command: uv run --no-sync celery -A app.workers.celery_app worker -Q batch_processing -c 2 -l info
 
   worker-gpu:
     profiles: ["gpu"]

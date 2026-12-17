@@ -109,6 +109,7 @@ class ProjectImageItem(BaseModel):
     source_type: str
     source_url: Optional[str] = None
     file_path: str
+    original_name: Optional[str] = None
     thumbnail_url: Optional[str] = None
     file_size_bytes: Optional[int] = 0
     width: Optional[int] = None
@@ -118,6 +119,9 @@ class ProjectImageItem(BaseModel):
     dedup_score: Optional[float] = None
     annotation_path: Optional[str] = None
     has_annotations: bool = False
+    annotation_origin: Optional[str] = None
+    needs_annotation: bool = False
+    nas_annotation_issue: Optional[str] = None
     created_at: datetime
 
 
@@ -175,6 +179,8 @@ class ProjectBatchCreateResponse(BaseModel):
 class ProjectAssetEligibilitySummary(BaseModel):
     project_id: uuid.UUID
     total_assets: int
+    pool_assets: int
+    assigned_pool_assets: int
     eligible_assets: int
     assigned_assets: int
     completed_assets: int
@@ -198,6 +204,7 @@ class ProjectJobSummary(BaseModel):
     name: str
     query: str
     status: str
+    preparation_status: Optional[str] = None
     sources: List[str]
     target_count: int = 0
     total_discovered: int = 0

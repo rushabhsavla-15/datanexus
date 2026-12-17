@@ -367,11 +367,12 @@ def _run_e2e_task_check(
     )
     db_session.add(job)
     jst = JobSourceTask(id=uuid.uuid4(), job_id=job.id, source_type="kaggle")
+    dataset_name = f"ds_xany_{task_type.lower()}_{uuid.uuid4().hex[:6]}"
     ds = Dataset(
         project_id=project.id,
-        name=f"ds_xany_{task_type.lower()}_{uuid.uuid4().hex[:6]}",
+        name=dataset_name,
         remote_name="local",
-        remote_path=str(tmp_path / "datasets"),
+        remote_path=str(tmp_path / "datasets" / dataset_name),
         catalog_state="SCANNING",
     )
     db_session.add_all([jst, ds])
@@ -681,11 +682,12 @@ def test_sam3_mask_fineness_controls_polygon_detail(db_session, tmp_path: Path, 
         )
         db_session.add(job)
         jst = JobSourceTask(id=uuid.uuid4(), job_id=job.id, source_type="web")
+        dataset_name = f"ds_fine_{uuid.uuid4().hex[:6]}"
         ds = Dataset(
             project_id=proj.id,
-            name=f"ds_fine_{uuid.uuid4().hex[:6]}",
+            name=dataset_name,
             remote_name="local",
-            remote_path=str(tmp_path / "datasets"),
+            remote_path=str(tmp_path / "datasets" / dataset_name),
             catalog_state="SCANNING",
         )
         db_session.add_all([jst, ds])

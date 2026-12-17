@@ -4,7 +4,7 @@ Bridges collected curation assets into annotation datasets:
 1. Materializes accepted images to dataset storage.
 2. Extracts and standardizes existing source bounding boxes (e.g. Roboflow).
 3. Executes Meta SAM 3 (SAM 3.1) vision model inference on GPU for unlabelled images.
-4. Generates both XAnyLabeling JSON sidecars and YOLO-format TXT label files.
+4. Writes X-AnyLabeling JSON sidecars for workstation review.
 5. Populates annotation.dataset_directories and annotation.dataset_files.
 6. Sets dataset catalog_state to READY and links project_id.
 """
@@ -21,15 +21,17 @@ from uuid import UUID
 
 import numpy as np
 from PIL import Image, ImageOps
+from sqlalchemy import func
 
 from app.utils.xanylabeling_validator import (
     normalize_xanylabeling_payload,
-    validate_batch,
+    _validate_shapes,
     validate_pair,
 )
 
 from app.curation.db.session import SessionLocal
 from app.curation.db.models.asset import Asset
+from app.curation.domain.nas_video_sequence import nas_media_filename, nas_media_order
 from app.curation.db.models.job import Job
 from app.curation.services.threshold_utils import (
     DEFAULT_NMS_IOU,
@@ -38,6 +40,7 @@ from app.curation.services.threshold_utils import (
 )
 from app.handoff.annotation_masks import mask_to_polygon
 from app.handoff.annotation_nms import annotation_keep_indices
+from app.handoff.models import DatasetSource
 from app.curation.storage import asset_files
 from app.curation.filtering.sam3_filter import Sam3Verifier
 from app.annotation.models import Dataset, DatasetDirectory, DatasetFile
@@ -314,7 +317,7 @@ def _resolve_source_classes(asset_obj: Asset) -> List[str]:
         return []
 
     raw_classes = list(getattr(asset_obj, "classes", None) or [])
-    cleaned = [str(c).strip() for c in raw_classes if c is not None and str(c).strip()]
+    cleaned = [str(c).strip() if c is not None else "" for c in raw_classes]
     if not cleaned:
         meta = getattr(asset_obj, "asset_metadata", None) or {}
         if isinstance(meta, dict) and isinstance(meta.get("source_labels"), list):
@@ -440,25 +443,70 @@ def _extract_source_annotations(
 
     raw_text = local_lbl_path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw_text:
-        return label_lines, shapes, cls_flags, False
+        return label_lines, shapes, cls_flags, (
+            src_type_val.lower() == "nas_share" and local_lbl_path.suffix.lower() == ".txt"
+        )
 
     suffix = local_lbl_path.suffix.lower()
     ann_fmt = getattr(asset_obj, "annotation_format", None)
     ann_fmt_val = (ann_fmt.value if hasattr(ann_fmt, "value") else str(ann_fmt or "")).lower()
 
-    # 1. JSON source (support COCO JSON; ignore previously auto-generated X-AnyLabeling JSON)
+    # 1. JSON source (COCO or NAS X-AnyLabeling/LabelMe sidecar)
     if suffix == ".json" or raw_text.startswith("{"):
         try:
             payload = json.loads(raw_text)
         except Exception:
             return label_lines, shapes, cls_flags, False
+        if src_type_val.lower() == "nas_share" and isinstance(payload, dict) and isinstance(payload.get("shapes"), list):
+            if payload.get("imageWidth", img_w) != img_w or payload.get("imageHeight", img_h) != img_h:
+                return [], [], {}, False
+            for shape in payload["shapes"]:
+                if not isinstance(shape, dict) or not isinstance(shape.get("label"), str):
+                    return [], [], {}, False
+                mapped = _map_source_class(shape["label"], taxonomy_entries)
+                if mapped is None:
+                    return [], [], {}, False
+                shape_type = shape.get("shape_type")
+                if (task_type in seg_tasks and shape_type != "polygon"
+                    or task_type == "OBJECT_DETECTION" and shape_type != "rectangle"):
+                    return [], [], {}, False
+                shapes.append({**shape, "label": mapped[1]})
+
+            if _validate_shapes(shapes, img_w, img_h):
+                return [], [], {}, False
+            if task_type in ("CLASSIFICATION", "IMAGE_CLASSIFICATION"):
+                for tag, enabled in (payload.get("flags") or {}).items():
+                    mapped = _map_source_class(tag, taxonomy_entries)
+                    if enabled is True and mapped is not None:
+                        cls_flags[mapped[1]] = True
+            return label_lines, shapes, cls_flags, True
+
         if isinstance(payload, dict) and "annotations" in payload and "categories" in payload:
             cat_map = {
                 c.get("id"): str(c.get("name", ""))
                 for c in (payload.get("categories") or [])
                 if isinstance(c, dict)
             }
-            for ann in payload.get("annotations") or []:
+            annotations = payload.get("annotations") or []
+            images = payload.get("images") or []
+            if src_type_val.lower() == "nas_share" and len(images) > 1:
+                metadata = getattr(asset_obj, "asset_metadata", None) or {}
+                source_image = str(metadata.get("nas_path") or asset_obj.original_name or "")
+                matches = [
+                    entry for entry in images
+                    if isinstance(entry, dict) and entry.get("file_name") and (
+                        source_image == str(entry["file_name"]).replace("\\", "/")
+                        or source_image.endswith("/" + str(entry["file_name"]).replace("\\", "/"))
+                    )
+                ]
+                if len(matches) != 1 or matches[0].get("id") is None:
+                    return [], [], {}, False
+                image_id = matches[0]["id"]
+                annotations = [entry for entry in annotations if isinstance(entry, dict) and entry.get("image_id") == image_id]
+                if not annotations:
+                    return [], [], {}, True
+
+            for ann in annotations:
                 if not isinstance(ann, dict):
                     continue
                 raw_cat = cat_map.get(ann.get("category_id"), "")
@@ -518,7 +566,7 @@ def _extract_source_annotations(
 
     for line in raw_text.splitlines():
         parts = line.strip().split()
-        if len(parts) < 5:
+        if not parts:
             continue
         try:
             src_cls_idx = int(float(parts[0]))
@@ -530,6 +578,13 @@ def _extract_source_annotations(
         if mapped is None:
             continue
         cls_id, lbl_name = mapped
+
+        if len(parts) == 1 and task_type in ("CLASSIFICATION", "IMAGE_CLASSIFICATION"):
+            _append_mapped_annotation(
+                cls_id=cls_id, lbl_name=lbl_name, img_w=img_w, img_h=img_h,
+                task_type=task_type, seg_tasks=seg_tasks,
+                label_lines=label_lines, shapes=shapes, cls_flags=cls_flags,
+            )
 
         # YOLO-seg polygon format: cls x1 y1 x2 y2 x3 y3 ... (>= 3 points => >= 7 tokens)
         if len(parts) >= 7 and (len(parts) - 1) % 2 == 0:
@@ -572,10 +627,19 @@ def _extract_source_annotations(
 def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, Any]:
     db = SessionLocal()
     shared_nas = _SharedNasSession()
+    link = None
     try:
         job_uuid = UUID(job_id_str)
         job = db.query(Job).filter(Job.id == job_uuid).first()
-        dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+        dataset = db.get(Dataset, dataset_id)
+        link = (
+            db.query(DatasetSource)
+            .filter(DatasetSource.job_id == job_uuid, DatasetSource.dataset_id == dataset_id)
+            .with_for_update()
+            .first()
+        )
+        if link and link.preparation_status == "READY":
+            return {"status": "ok", "dataset_id": dataset_id}
 
         if not job or not dataset:
             raise ValueError(f"Job {job_id_str} or Dataset {dataset_id} not found")
@@ -609,8 +673,10 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
             f"conf_threshold={conf_threshold:.2f}, mask_threshold={mask_threshold:.2f}, mask_fineness={mask_fineness:.4f}"
         )
 
+        is_project_pool = bool(job.project_id and dataset.name.startswith(f"project-{job.project_id}"))
+        primary_root = Path("/data") / dataset.remote_path
         target_roots = [
-            Path("/data/datasets") / dataset.name,
+            primary_root,
             Path("/tmp/nas_annotation_mock/data/datasets") / dataset.name,
         ]
         classes_txt_bytes = ("\n".join(taxonomy_labels) + "\n").encode("utf-8")
@@ -625,7 +691,7 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                 Asset.job_id == job_uuid,
                 Asset.status.in_(["completed", "nas_verified", "ready_for_upload", "uploading", "relevance_passed"]),
             )
-            .order_by(Asset.discovered_at.asc())
+            .order_by(*nas_media_order(), Asset.discovered_at, Asset.id)
             .all()
         )
 
@@ -648,13 +714,12 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
         }
 
         for a in assets:
+            image_dir = target_roots[0] / "images"
+            cached_filenames = (
+                nas_media_filename(a, f"{a.id}{ext}") for ext in _supported_exts
+            )
             local_cached_img = next(
-                (
-                    target_roots[0] / "images" / f"{a.id}{ext}"
-                    for ext in _supported_exts
-                    if (target_roots[0] / "images" / f"{a.id}{ext}").exists()
-                    and (target_roots[0] / "images" / f"{a.id}{ext}").stat().st_size > 0
-                ),
+                (p for p in (image_dir / name for name in cached_filenames) if p.is_file() and p.stat().st_size > 0),
                 None,
             )
             local_img_path = None
@@ -701,9 +766,7 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                     img_bytes = buf.getvalue()
                     img_size = len(img_bytes)
 
-            img_filename = f"{a.id}{target_ext}"
-            processed_assets.append(a)
-            asset_img_filenames[a.id] = img_filename
+            img_filename = nas_media_filename(a, f"{a.id}{target_ext}")
             for tr in target_roots:
                 dst_img = tr / "images" / img_filename
                 if not dst_img.exists() or dst_img.stat().st_size != img_size:
@@ -713,10 +776,18 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
             shapes: List[Dict[str, Any]] = []
             cls_flags: Dict[str, Any] = {}
 
-            # 1. Check existing source annotations (strictly class-mapped & polygon-checked)
-            if a.annotation_nas_path:
+            used_source = False
+            metadata = a.asset_metadata or {}
+            is_nas_image_import = bool(metadata.get("nas_image_import"))
+            source_label_path = a.annotation_nas_path
+            original_label_path = metadata.get("nas_annotation_path") if is_nas_image_import else None
+            if not source_label_path and original_label_path:
+                source_label_path = asset_files.make_remote_path(original_label_path)
+            annotation_issue = metadata.get("nas_annotation_issue") if is_nas_image_import else None
+            # 1. Read and normalize an existing source label for the project taxonomy.
+            if source_label_path:
                 try:
-                    local_lbl_path = _materialize_with_fallback(a.annotation_nas_path, asset_obj=a, shared_nas=shared_nas)
+                    local_lbl_path = _materialize_with_fallback(source_label_path, asset_obj=a, shared_nas=shared_nas)
                     src_lines, src_shapes, src_flags, used_source = _extract_source_annotations(
                         a,
                         local_lbl_path,
@@ -734,12 +805,15 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                 except Exception as e:
                     logger.warning(f"Error reading source label for {a.id}: {e}")
 
-            # 2. SAM 3 auto-annotation if unlabelled (per taxonomy label, reusing image state)
-            if not label_lines and not cls_flags:
+            if is_nas_image_import and source_label_path and not used_source:
+                annotation_issue = annotation_issue or "unusable_source"
+
+            # 2. Run SAM only when the image has no source label or unresolved match.
+            if not used_source and not annotation_issue:
                 if verifier is None:
                     verifier = Sam3Verifier()
                 sam3_count += 1
-                with Image.open(local_img_path) as pil_im:
+                with Image.open(target_roots[0] / "images" / img_filename) as pil_im:
                     pil_rgb = pil_im.convert("RGB")
                     image_or_state: Any = pil_rgb
                     if getattr(verifier, "_processor", None) is not None:
@@ -880,14 +954,25 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
 
             # 3. Write XAnyLabeling JSON and standard label files
             is_cls_task = task_type in ("CLASSIFICATION", "IMAGE_CLASSIFICATION")
-            if (is_cls_task and not cls_flags and not shapes) or (not is_cls_task and not shapes):
+            has_labels = bool(shapes or (is_cls_task and cls_flags))
+            if not has_labels and not used_source and not is_nas_image_import:
                 from app.curation.domain.enums import AssetStatus
                 a.status = AssetStatus.RELEVANCE_REJECTED
                 a.annotation_nas_path = None
+                for root in target_roots:
+                    (root / "images" / img_filename).unlink(missing_ok=True)
                 logger.info(f"[AUTO ANNOTATE] Rejected asset {a.id}: SAM 3.1 produced 0 valid detections/masks for {taxonomy_labels}")
                 continue
 
             xany_flags: Dict[str, Any] = {"task_type": task_type}
+            annotation_origin = "nas" if used_source or annotation_issue else "sam3"
+            needs_annotation = is_nas_image_import and not has_labels and not used_source
+            if is_nas_image_import:
+                xany_flags["annotation_origin"] = annotation_origin
+                if annotation_issue:
+                    xany_flags["nas_annotation_issue"] = annotation_issue
+                if needs_annotation:
+                    xany_flags["needs_annotation"] = True
             xany_flags.update(cls_flags)
             xany_json = normalize_xanylabeling_payload(
                 {
@@ -901,13 +986,14 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
             )
             json_bytes = json.dumps(xany_json, indent=2, allow_nan=False).encode("utf-8")
 
-            json_filename = f"{a.id}.json"
+            json_filename = str(Path(img_filename).with_suffix(".json"))
             for tr in target_roots:
                 (tr / "images" / json_filename).write_bytes(json_bytes)
 
             pair_errs = validate_pair(
                 target_roots[0] / "images" / img_filename,
                 target_roots[0] / "images" / json_filename,
+                allowed_labels=taxonomy_labels,
             )
             if pair_errs:
                 logger.warning(f"Validation errors for {img_filename} / {json_filename}: {pair_errs}")
@@ -918,8 +1004,25 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                         "error": pe,
                     })
 
+            if pair_errs:
+                for root in target_roots:
+                    (root / "images" / img_filename).unlink(missing_ok=True)
+                    (root / "images" / json_filename).unlink(missing_ok=True)
+                continue
+
+            if is_nas_image_import:
+                a.asset_metadata = {
+                    **(a.asset_metadata or {}),
+                    "annotation_origin": annotation_origin,
+                    "needs_annotation": needs_annotation,
+                    "nas_annotation_issue": annotation_issue,
+                }
+            processed_assets.append(a)
+            asset_img_filenames[a.id] = img_filename
+            a.annotation_nas_path = str(target_roots[0] / "images" / json_filename)
+
             # Upload generated X-AnyLabeling JSON to remote NAS annotations/ if asset is on NAS
-            if a.nas_path and (str(a.nas_path).startswith("nas://") or asset_files.is_remote(str(a.nas_path))):
+            if not annotation_issue and a.nas_path and asset_files.is_remote(str(a.nas_path)):
                 try:
                     remote_img = str(a.nas_path)[6:] if str(a.nas_path).startswith("nas://") else str(a.nas_path)
                     remote_ann_json = remote_img.replace("/images/", "/annotations/").rsplit(".", 1)[0] + ".json"
@@ -949,7 +1052,7 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                     AnnotationReview.project_id == job.project_id,
                     AnnotationReview.asset_id == a.id,
                 ).delete(synchronize_session=False)
-                for shp in shapes:
+                for shp in shapes if not used_source else []:
                     pts = shp.get("points")
                     bbox = None
                     if shp.get("shape_type") == "rectangle" and pts and len(pts) == 2:
@@ -988,85 +1091,77 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
                 )
                 db.add(rev)
 
-        # 4. Synchronize database tables
-        db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset.id).delete(synchronize_session=False)
-        db.query(DatasetDirectory).filter(DatasetDirectory.dataset_id == dataset.id).delete(synchronize_session=False)
-        db.commit()
+        if skipped_unreachable and not processed_assets:
+            raise RuntimeError(f"Could not read {skipped_unreachable} image(s) from collection run {job_id_str}")
 
-        dir_images = DatasetDirectory(
-            dataset_id=dataset.id,
-            normalized_path="images",
-            parent_path=None,
-            direct_image_count=len(processed_assets),
-            direct_json_count=len(processed_assets),
-            direct_txt_count=0,
-            direct_other_count=0,
-            recursive_image_count=len(processed_assets),
-            recursive_json_count=len(processed_assets),
-            recursive_txt_count=0,
-            recursive_other_count=0,
-        )
-        db.add(dir_images)
+        # Append files to the shared catalog without changing existing file IDs or claims.
+        dataset = db.query(Dataset).filter(Dataset.id == dataset_id).populate_existing().with_for_update().one()
+        version = dataset.current_catalog_version or "v1"
+        existing_paths = {
+            row[0] for row in db.query(DatasetFile.normalized_path).filter_by(dataset_id=dataset.id)
+        }
+        db_files = []
+        for asset in processed_assets:
+            image_name = asset_img_filenames[asset.id]
+            for basename, category in ((image_name, "IMAGE"), (str(Path(image_name).with_suffix(".json")), "JSON")):
+                rel_path = f"images/{basename}"
+                if rel_path in existing_paths:
+                    continue
+                db_files.append(DatasetFile(
+                    dataset_id=dataset.id,
+                    normalized_path=rel_path,
+                    basename=basename,
+                    extension=Path(basename).suffix.lower(),
+                    category=category,
+                    size=(target_roots[0] / rel_path).stat().st_size,
+                    file_state="ELIGIBLE",
+                    fingerprint=asset.checksum_sha256 if category == "IMAGE" else None,
+                    catalog_version=version,
+                ))
+        db.add_all(db_files)
         db.flush()
 
-        db_files = []
-        for a in processed_assets:
-            img_filename = asset_img_filenames.get(a.id, f"{a.id}.jpg")
-            img_ext = Path(img_filename).suffix.lower() or ".jpg"
-            img_p = Path("/data/datasets") / dataset.name / "images" / img_filename
-            sz = img_p.stat().st_size if img_p.exists() else 0
+        directory = db.query(DatasetDirectory).filter_by(dataset_id=dataset.id, normalized_path="images").first()
+        if directory is None:
+            directory = DatasetDirectory(dataset_id=dataset.id, normalized_path="images")
+            db.add(directory)
 
-            db_files.append(
-                DatasetFile(
-                    dataset_id=dataset.id,
-                    normalized_path=f"images/{img_filename}",
-                    basename=img_filename,
-                    extension=img_ext,
-                    category="IMAGE",
-                    size=sz,
-                    file_state="ELIGIBLE",
-                    fingerprint=a.checksum_sha256,
-                    catalog_version="v1",
+        counts = dict(
+            db.query(DatasetFile.category, func.count(DatasetFile.id))
+            .filter(DatasetFile.dataset_id == dataset.id, DatasetFile.normalized_path.like("images/%"))
+            .group_by(DatasetFile.category)
+            .all()
+        )
+        directory.direct_image_count = directory.recursive_image_count = counts.get("IMAGE", 0)
+        directory.direct_json_count = directory.recursive_json_count = counts.get("JSON", 0)
+
+        invalid_pairs = len({error["image"] for error in pair_validation_errors})
+        validation_report = {
+            "batch_id": job_id_str,
+            "total_images": len(processed_assets) + invalid_pairs,
+            "valid_pairs": len(processed_assets),
+            "invalid_pairs": invalid_pairs,
+            "status": (
+                "PARTIALLY_VALID" if invalid_pairs and processed_assets
+                else "READY_FOR_VERIFICATION" if processed_assets
+                else "INVALID"
+            ),
+            "errors": pair_validation_errors,
+        }
+        report_name = f"validation-{job_id_str}.json" if is_project_pool else "validation_report.json"
+        for root in target_roots:
+            try:
+                (root / report_name).write_text(
+                    json.dumps(validation_report, indent=2), encoding="utf-8",
                 )
-            )
-
-            json_filename = f"{a.id}.json"
-            json_p = Path("/data/datasets") / dataset.name / "images" / json_filename
-            json_sz = json_p.stat().st_size if json_p.exists() else 0
-            db_files.append(
-                DatasetFile(
-                    dataset_id=dataset.id,
-                    normalized_path=f"images/{json_filename}",
-                    basename=json_filename,
-                    extension=".json",
-                    category="JSON",
-                    size=json_sz,
-                    file_state="ELIGIBLE",
-                    fingerprint=None,
-                    catalog_version="v1",
-                )
-            )
-
-        db.bulk_save_objects(db_files)
+            except OSError:
+                logger.warning("Could not save validation report for %s", job_id_str, exc_info=True)
 
         dataset.catalog_state = "READY"
-        dataset.current_catalog_version = "v1"
-        dataset.project_id = job.project_id
+        dataset.current_catalog_version = version
+        if link:
+            link.preparation_status = "READY"
         db.commit()
-
-        validation_report = validate_batch(
-            target_roots[0] / "images",
-            batch_id=dataset.name,
-            require_non_empty=bool(processed_assets),
-        )
-        for tr in target_roots:
-            try:
-                (tr / "validation_report.json").write_text(
-                    json.dumps(validation_report, indent=2),
-                    encoding="utf-8",
-                )
-            except Exception as rep_err:
-                logger.warning(f"Could not write validation_report.json to {tr}: {rep_err}")
 
         logger.info(
             f"Auto-annotation pipeline finished: {len(db_files)} files created for Dataset {dataset.id} "
@@ -1083,6 +1178,17 @@ def run_auto_annotate_pipeline(job_id_str: str, dataset_id: int) -> Dict[str, An
             "validation_status": validation_report.get("status"),
             "validation_report": validation_report,
         }
+    except Exception:
+        db.rollback()
+        if link is not None:
+            db.refresh(link, with_for_update=True)
+            if link.preparation_status != "READY":
+                link.preparation_status = "ERROR"
+                dataset = db.query(Dataset).filter(Dataset.id == dataset_id).with_for_update().one()
+                if not dataset.current_catalog_version:
+                    dataset.catalog_state = "ERROR"
+                db.commit()
+        raise
     finally:
         shared_nas.reset()
         db.close()

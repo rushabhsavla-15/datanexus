@@ -258,7 +258,7 @@ export function NasConfigForm({
         </Field>
 
         {protocol !== 'local' && (
-          <div className="grid gap-4 sm:grid-cols-[1fr_10rem]">
+          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(6rem,10rem)]">
             <Field label="Host" htmlFor="nas-host" error={errors.host?.message}>
               <Input id="nas-host" {...register('host')} placeholder="nas.local or 192.168.1.10" />
             </Field>

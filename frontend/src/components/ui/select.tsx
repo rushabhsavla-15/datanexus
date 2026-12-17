@@ -15,7 +15,7 @@ function SelectTrigger({
   return (
     <SelectPrimitive.Trigger
       className={cn(
-        'flex h-9 w-full items-center justify-between gap-2 rounded-md border border-line-subtlest bg-bg-surface px-3 py-2 text-sm text-txt shadow-xs outline-none hover:border-line-subtle disabled:cursor-not-allowed disabled:bg-bg-disabled disabled:text-txt-disabled disabled:border-line-disabled [&>span]:line-clamp-1',
+        'flex h-9 w-full min-w-0 max-w-full items-center justify-between gap-2 rounded-md border border-line-subtlest bg-bg-surface px-3 py-2 text-sm text-txt shadow-xs outline-none hover:border-line-subtle disabled:cursor-not-allowed disabled:bg-bg-disabled disabled:text-txt-disabled disabled:border-line-disabled [&>span]:truncate',
         'focus:border-line-primary focus:ring-2 focus:ring-ring-primary',
         className,
       )}
@@ -23,7 +23,7 @@ function SelectTrigger({
     >
       {children}
       <SelectPrimitive.Icon asChild>
-        <ChevronDownIcon className="size-4 opacity-50" />
+        <ChevronDownIcon className="size-4 shrink-0 opacity-50" />
       </SelectPrimitive.Icon>
     </SelectPrimitive.Trigger>
   )
@@ -39,7 +39,7 @@ function SelectContent({
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
         className={cn(
-          'relative z-50 max-h-96 min-w-32 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0',
+          'relative z-50 max-h-[min(24rem,var(--radix-select-content-available-height,24rem))] min-w-0 max-w-[var(--radix-select-content-available-width,calc(100vw-1.5rem))] overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0',
           position === 'popper' && 'data-[side=bottom]:translate-y-1 data-[side=top]:-translate-y-1',
           className,
         )}
@@ -47,7 +47,7 @@ function SelectContent({
         {...props}
       >
         <SelectPrimitive.Viewport
-          className={cn('p-1', position === 'popper' && 'w-full min-w-[var(--radix-select-trigger-width)]')}
+          className={cn('p-1', position === 'popper' && 'w-full min-w-[min(var(--radix-select-trigger-width),var(--radix-select-content-available-width))]')}
         >
           {children}
         </SelectPrimitive.Viewport>
@@ -60,7 +60,7 @@ function SelectItem({ className, children, ...props }: React.ComponentProps<type
   return (
     <SelectPrimitive.Item
       className={cn(
-        'relative flex w-full cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm text-txt outline-hidden select-none focus:bg-primary-lightest focus:text-txt data-[disabled]:pointer-events-none data-[disabled]:text-txt-disabled',
+        'relative flex w-full cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm text-txt outline-hidden select-none break-words focus:bg-primary-lightest focus:text-txt data-[disabled]:pointer-events-none data-[disabled]:text-txt-disabled',
         className,
       )}
       {...props}

@@ -16,6 +16,7 @@ import { Topbar } from '@/components/layout/Topbar'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -147,7 +148,7 @@ export function ProjectsPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         <div>
           <h2 className="text-xl font-bold tracking-tight">DataNexus Projects</h2>
           <p className="text-sm text-muted-foreground">
@@ -162,7 +163,7 @@ export function ProjectsPage() {
         )}
 
         {loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,19rem),1fr))] gap-4 lg:gap-6">
             {[1, 2, 3].map((i) => (
               <Card key={i} className="animate-pulse h-52 bg-muted/40" />
             ))}
@@ -181,7 +182,7 @@ export function ProjectsPage() {
             </Button>
           </Card>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,19rem),1fr))] gap-4 lg:gap-6">
             {projects.map((p) => {
               const curationPct = Math.min(100, Math.round(((p.curated_images_count || 0) / Math.max(1, p.target_count)) * 100))
               const annotationPct = Math.min(100, Math.round(((p.annotated_images_count || 0) / Math.max(1, p.target_count)) * 100))
@@ -205,7 +206,7 @@ export function ProjectsPage() {
                       </div>
                     </div>
                     <CardTitle className="text-base font-semibold mt-2 text-txt">
-                      <Link to={`/projects/${p.id}`} className="text-txt hover:text-primary-text transition-colors">
+                      <Link to={`/projects/${p.id}`} className="wrap-anywhere text-txt hover:text-primary-text transition-colors">
                         {p.name}
                       </Link>
                     </CardTitle>
@@ -245,7 +246,7 @@ export function ProjectsPage() {
                       <Progress value={annotationPct} className="h-1.5 bg-muted" />
                     </div>
 
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground pt-1">
                       <span className="flex items-center gap-1">
                         <CalendarIcon className="size-3" /> Created: {createdDate}
                       </span>
@@ -254,8 +255,8 @@ export function ProjectsPage() {
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between pt-2 border-t text-xs">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs">
+                      <div className="flex flex-wrap items-center gap-1 sm:gap-2">
                         <Button
                           variant="ghost"
                           size="sm"
@@ -291,12 +292,13 @@ export function ProjectsPage() {
 
       {/* Safe Delete Confirmation Dialog */}
       {projectToDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4">
-          <Card className="w-full max-w-md border-destructive/50 shadow-lg">
+        <Dialog open onOpenChange={(open) => { if (!open && !deleting) setProjectToDelete(null) }}>
+          <DialogContent className="max-w-md p-0">
+          <Card className="w-full border-destructive/50 shadow-none">
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2 text-destructive">
                 <AlertTriangleIcon className="size-5 shrink-0" />
-                <CardTitle className="text-base">Confirm Permanent Project Deletion</CardTitle>
+                <DialogTitle className="pr-6 text-base">Confirm Permanent Project Deletion</DialogTitle>
               </div>
               <CardDescription className="text-xs pt-1">
                 This action is non-reversible. It will permanently remove <strong>{projectToDelete.name}</strong>, along with all associated sourcing jobs, curated assets, and annotation assignments.
@@ -305,7 +307,7 @@ export function ProjectsPage() {
             <form onSubmit={handleDelete}>
               <CardContent className="space-y-3 pb-3">
                 <p className="text-xs text-muted-foreground">
-                  Please type the project name <code className="font-semibold text-foreground bg-muted px-1 py-0.5 rounded">{projectToDelete.name}</code> to confirm:
+                  Please type the project name <code className="wrap-anywhere font-semibold text-foreground bg-muted px-1 py-0.5 rounded">{projectToDelete.name}</code> to confirm:
                 </p>
                 <Input
                   value={confirmNameInput}
@@ -315,7 +317,7 @@ export function ProjectsPage() {
                   autoFocus
                 />
               </CardContent>
-              <div className="flex items-center justify-end gap-2 p-4 pt-2 border-t">
+              <div className="flex flex-wrap items-center justify-end gap-2 p-4 pt-2 border-t">
                 <Button
                   type="button"
                   variant="outline"
@@ -336,17 +338,19 @@ export function ProjectsPage() {
               </div>
             </form>
           </Card>
-        </div>
+          </DialogContent>
+        </Dialog>
       )}
 
       {/* Edit Project Dialog */}
       {projectToEdit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4">
-          <Card className="w-full max-w-md shadow-lg">
+        <Dialog open onOpenChange={(open) => { if (!open && !savingEdit) setProjectToEdit(null) }}>
+          <DialogContent className="max-w-md p-0">
+          <Card className="w-full border-0 shadow-none">
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">
                 <EditIcon className="size-5 text-primary shrink-0" />
-                <CardTitle className="text-base">Edit Project Information</CardTitle>
+                <DialogTitle className="pr-6 text-base">Edit Project Information</DialogTitle>
               </div>
             </CardHeader>
             <form onSubmit={handleEditSubmit}>
@@ -371,7 +375,7 @@ export function ProjectsPage() {
                   />
                 </div>
               </CardContent>
-              <div className="flex items-center justify-end gap-2 p-4 pt-2 border-t">
+              <div className="flex flex-wrap items-center justify-end gap-2 p-4 pt-2 border-t">
                 <Button
                   type="button"
                   variant="outline"
@@ -391,7 +395,8 @@ export function ProjectsPage() {
               </div>
             </form>
           </Card>
-        </div>
+          </DialogContent>
+        </Dialog>
       )}
     </>
   )

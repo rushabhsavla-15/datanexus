@@ -1,3 +1,4 @@
+import { TableScroll } from '@/components/ui/table'
 import { useEffect, useState } from 'react'
 import { Clock3 } from 'lucide-react'
 
@@ -171,7 +172,7 @@ export function AnnotationActivityPanel({ query, zone, selectAnnotator, selectPr
 
     </div>
     {error && <p role="alert" className="rounded border border-line-subtlest p-3">{error}</p>}
-    {summary && <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+    {summary && <div className="summary-grid gap-3">
       {([
         ['Submitted in period', total?.submitted],
         ['Approved in period', total?.validated],
@@ -184,7 +185,8 @@ export function AnnotationActivityPanel({ query, zone, selectAnnotator, selectPr
     </div>}
     <div className={panel}>
       <h2 className="mb-3 text-lg font-semibold">{view === 'annotator' ? 'Annotator activity and backlog' : 'Project activity and backlog'}</h2>
-      {!summary ? <p>Loading activity…</p> : <div className="overflow-x-auto">
+      {!summary ? <p>Loading activity…</p> : <div>
+        <TableScroll>
         <table className="w-full text-left text-sm">
           <thead><tr className="border-y border-line-subtlest bg-bg-sunken">
             <th className="px-3 py-2">{view === 'annotator' ? 'Annotator' : 'Project'}</th>
@@ -209,6 +211,7 @@ export function AnnotationActivityPanel({ query, zone, selectAnnotator, selectPr
             })}
           </tbody>
         </table>
+        </TableScroll>
         {groups.length > groupLimit && <button className={`${control} mt-3`} onClick={() => setGroupLimit(limit => limit + 20)}>Show more groups</button>}
       </div>}
     </div>

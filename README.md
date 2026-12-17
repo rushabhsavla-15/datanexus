@@ -5,8 +5,8 @@ DataNexus collects images, prepares annotation datasets, assigns work, and recor
 ## End-to-end workflow
 
 1. **Create a project and start collection.** An admin creates a project, configures a collection job, selects sources, and sets a target or deadline. The [project API](backend/app/project/router.py) links jobs to the project. [Curation connectors](backend/app/curation/connectors/) discover candidates, and [Celery tasks](backend/app/curation/tasks/) download, standardize, filter, and export assets. The job detail screen shows status and counters. Source tasks track individual source progress.
-2. **Prepare an annotation dataset.** From a collected job, **Send to Annotation** creates the dataset and its lineage link to the job. The [handoff service](backend/app/handoff/service.py) queues [auto-annotation](backend/app/handoff/auto_annotate.py) on the filtering worker to prepare assets and populate the catalog. For images already on NAS, **Manual Assignment** creates an annotation project from an existing folder and queues a catalog scan through the [dataset API](backend/app/annotation/routers/datasets.py) and [sync worker](backend/app/workers/sync_worker/worker.py).
-3. **Assign images.** An admin opens the project or the [Manual Assignment screen](frontend/src/pages/annotation/ManualAssignmentsPage.tsx), selects an annotator, and sets the image allocation. Manual NAS assignments can target a folder directly or include its descendants. The [assignment API](backend/app/annotation/routers/assignments.py) manages allocation, manifests, pause, resume, and cancellation.
+2. **Prepare the project dataset pool.** A completed collection run queues [annotation preparation](backend/app/handoff/service.py). To use existing NAS files, open **Projects → Sources → NAS Network Share**, choose **Images** or **Videos**, select a folder, and launch a run. Image imports search the selected directory tree for matching sidecar labels. The [preparation worker](backend/app/handoff/auto_annotate.py) reuses matching labels and generates drafts for images without a match. Ambiguous or incompatible labels are flagged for review.
+3. **Assign images.** Open **Dataset Pool** or **Review** in the project, choose an annotator and batch size, and dispatch prepared images. The [assignment service](backend/app/annotation/assignment_service.py) claims the selected images and queues the workstation files for staging.
 4. **Annotate and submit.** The workstation client fetches its assignment manifest, downloads images, and launches X-AnyLabeling. The [desktop agent](local-app/annotator_agent/) manages local files and submits the annotation results through the [desktop API routes](backend/app/compat/router.py).
 5. **Review and report.** Admins can inspect assignments and approve completion or return work for rework. The [dashboard](frontend/src/pages/DashboardPage.tsx) shows assignment and review activity. [Reports & Analytics](frontend/src/pages/ReportsPage.tsx) uses the [reporting API](backend/app/reporting/router.py) for summaries, historical reports, and downloads.
 
@@ -72,12 +72,12 @@ On a configured GPU host, start with `COMPOSE_PROFILES=gpu ./scripts/start.sh` t
 ```bash
 ./scripts/health.sh
 docker compose ps
-docker compose logs -f api worker-io sync-worker
+docker compose logs -f api worker-io worker-batch sync-worker
 docker compose --profile gpu logs -f worker-gpu
 docker compose logs -f worker-reporting
 ```
 
-For a collection job, compare its download and accepted counters over time and check its source-task activity. For an NAS project in **Scanning**, follow `sync-worker`. For a collected job handed off to annotation, follow `worker-gpu`. Celery Beat schedules recurring work, and the reporting worker handles jobs on the `reporting` queue.
+For a collection job, compare its download and accepted counters over time and check its source-task activity. The batch worker processes one active batch per job at a time, while the I/O worker can continue running source completion callbacks. For an NAS project in **Scanning**, follow `sync-worker`. For a collected job handed off to annotation, follow `worker-gpu`. Celery Beat schedules recurring work, and the reporting worker handles jobs on the `reporting` queue.
 
 ## Develop and test
 

@@ -63,17 +63,17 @@ export function JobAssetsPage() {
         }
       />
 
-      <div className="flex flex-col gap-4 p-6">
+      <div className="flex flex-col gap-4 page-gutter">
         {activeExportId && jobId && <ExportStatusPanel exportId={activeExportId} jobId={jobId} />}
 
-        {!job && jobId && <Skeleton className="h-8 w-64" />}
+        {!job && jobId && <Skeleton className="h-8 w-full max-w-64" />}
 
         <div className="flex flex-wrap gap-3">
           <SearchInput
             value={searchInput}
             onChange={setSearchInput}
             placeholder="Search by filename or dataset…"
-            className="w-72"
+            className="w-full sm:w-64"
           />
           <AssetFilterBar
             status={status}

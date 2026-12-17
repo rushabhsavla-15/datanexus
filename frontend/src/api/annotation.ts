@@ -125,6 +125,7 @@ export interface HandoffStatus {
   dataset_id?: number
   dataset_name?: string
   created_at?: string
+  preparation_status?: string
 }
 
 export interface HandoffResult {
@@ -228,8 +229,10 @@ export interface AnnotationNasSummaryResult {
   error?: string
 }
 
-export async function getAnnotationOverview(): Promise<AnnotationOverviewResponse> {
-  return apiFetch<AnnotationOverviewResponse>('/api/v1/annotation/datasets/overview')
+export async function getAnnotationOverview(projectId?: string): Promise<AnnotationOverviewResponse> {
+  return apiFetch<AnnotationOverviewResponse>('/api/v1/annotation/datasets/overview', {
+    query: projectId ? { project_id: projectId } : undefined,
+  })
 }
 
 export async function listDatasets(): Promise<Dataset[]> {
@@ -241,6 +244,7 @@ export async function getDataset(id: number): Promise<Dataset> {
 }
 
 export async function createDataset(payload: {
+  project_id?: string
   name: string
   title?: string
   description?: string
@@ -361,13 +365,29 @@ export async function fetchAssignmentImageBlobUrl(assignmentId: number, fileId: 
   return URL.createObjectURL(blob)
 }
 
+export interface EligibleCountResponse {
+  dataset_id: number
+  scope: string
+  scope_type: string
+  eligible_count: number
+  annotated_count?: number
+  unannotated_count?: number
+  selected_annotated_count?: number
+  selected_unannotated_count?: number
+}
+
 export async function getDatasetEligibleCount(
   datasetId: number,
   scope = '',
-  scopeType = 'RECURSIVE'
-): Promise<{ dataset_id: number; scope: string; scope_type: string; eligible_count: number }> {
+  scopeType = 'RECURSIVE',
+  requestedCount?: number
+): Promise<EligibleCountResponse> {
   return apiFetch(`/api/v1/annotation/datasets/${datasetId}/eligible-count`, {
-    query: { scope, scope_type: scopeType },
+    query: {
+      scope,
+      scope_type: scopeType,
+      ...(requestedCount !== undefined && requestedCount > 0 ? { requested_count: requestedCount } : {}),
+    },
   })
 }
 

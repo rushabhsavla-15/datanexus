@@ -1,21 +1,22 @@
-"""Hand-off service: bridges completed Curation Jobs into Annotation Datasets."""
+"""Service for moving completed collection runs into annotation."""
 
 import logging
 import uuid
-from typing import Optional, Dict, Any
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.annotation.models import AuditEvent, Dataset
 from app.core.config import get_settings
-from app.core.slugify import job_folder_name
-from app.handoff.models import DatasetSource
-from app.annotation.models import Dataset, SyncJob, AuditEvent
 from app.curation.db.models.job import Job
 from app.curation.domain.enums import JobStatus
+from app.handoff.models import DatasetSource
+from app.project.models import Project
+from app.core.slugify import job_folder_name
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
 
 
 def send_job_to_annotation(
@@ -23,103 +24,90 @@ def send_job_to_annotation(
     job_id: uuid.UUID,
     current_user_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Idempotently registers a Curation Job as an Annotation Dataset and enqueues catalog scanning."""
-    job = db.query(Job).filter(Job.id == job_id).first()
+    """Attach a completed run to its annotation dataset and queue preparation."""
+    job = db.query(Job).filter(Job.id == job_id).with_for_update().first()
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sourcing job {job_id} not found")
 
-    # Check for existing hand-off
-    existing_link = db.query(DatasetSource).filter(DatasetSource.job_id == job_id).first()
-    if existing_link:
-        ds = db.query(Dataset).filter(Dataset.id == existing_link.dataset_id).first()
-        if ds:
-            return {
-                "status": "ok",
-                "is_new": False,
-                "dataset_id": ds.id,
-                "dataset_name": ds.name,
-                "job_id": job.id,
-                "catalog_scan_job_id": None,
-                "message": f"Job already linked to Dataset '{ds.name}' (ID: {ds.id})",
-            }
+    link = get_job_handoff_status(db, job_id)
+    is_new = link is None
+    if link:
+        dataset = db.get(Dataset, link.dataset_id)
+    else:
+        if job.status not in (JobStatus.COMPLETED, JobStatus.COMPLETED_PARTIAL):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Collection must finish before annotation preparation.")
 
-    # Generate folder name and paths
-    folder_name = job_folder_name(job.name, job.id)
-    remote_path = f"{settings.dataset_root}/{folder_name}"
+        settings = get_settings()
+        project = None
+        if job.project_id:
+            project = db.query(Project).filter(Project.id == job.project_id).with_for_update().one()
+        name = f"project-{project.id}" if project else job_folder_name(job.name, job.id)
+        dataset = db.query(Dataset).filter(Dataset.name == name).first() if project else None
 
-    # Ensure dataset name uniqueness
-    base_name = folder_name
-    counter = 1
-    while db.query(Dataset).filter(Dataset.name == folder_name).first() is not None:
-        folder_name = f"{base_name}-{counter}"
-        counter += 1
+        if dataset is None:
+            base_name = name
+            counter = 1
+            while db.query(Dataset.id).filter(Dataset.name == name).first() is not None:
+                name = f"{base_name}-{counter}"
+                counter += 1
+            dataset_root = Path("/data") / settings.dataset_root
+            dataset = Dataset(
+                name=name,
+                title=f"{project.name[:242]} Dataset Pool" if project else (job.name or f"Job {str(job.id)[:8]}"),
+                remote_name=settings.default_remote_name,
+                remote_path=str(dataset_root / name),
+                catalog_state="SCANNING",
+                project_status="ACTIVE",
+                project_id=job.project_id,
+            )
+            db.add(dataset)
+            db.flush()
 
-    ds = Dataset(
-        name=folder_name,
-        title=job.name or f"Job {str(job.id)[:8]}",
-        description=f"Auto-generated from Curation Job {job.id} (Query: {job.query})",
-        remote_name=settings.default_remote_name,
-        remote_path=remote_path,
-        catalog_state="SCANNING",
-        project_status="ACTIVE",
-        project_id=job.project_id,
-    )
-    db.add(ds)
-    db.flush()  # populate ds.id
+        link = DatasetSource(dataset_id=dataset.id, job_id=job_id, created_by=current_user_id)
+        db.add(link)
+        if current_user_id:
+            db.add(AuditEvent(
+                user_id=current_user_id,
+                action="JOB_HANDOFF_TO_ANNOTATION",
+                resource_type="dataset",
+                resource_id=str(dataset.id),
+                details={"job_id": str(job_id), "dataset_name": dataset.name},
+            ))
 
-    link = DatasetSource(
-        dataset_id=ds.id,
-        job_id=job.id,
-        created_by=current_user_id,
-    )
-    db.add(link)
+    result = {
+        "status": "ok",
+        "is_new": is_new,
+        "dataset_id": dataset.id,
+        "dataset_name": dataset.name,
+        "job_id": job_id,
+        "catalog_scan_job_id": None,
+    }
+    if not is_new and link.preparation_status != "ERROR":
+        db.commit()
+        return {**result, "message": f"Annotation preparation is {link.preparation_status.lower()}."}
 
-    # Note: Catalog scan is not queued ahead of time here because auto_annotate_dataset_task
-    # materializes files, runs model inference, and directly populates dataset_files and
-    # dataset_directories to READY status. Queueing CATALOG_SCAN prematurely causes sync_worker
-    # to scan an empty disk directory and wipe the dataset catalog before inference completes.
+    link.preparation_status = "QUEUED"
+    if not dataset.current_catalog_version:
+        dataset.catalog_state = "SCANNING"
+    db.commit()
 
-    # Trigger automatic annotation & catalog population on GPU worker
     try:
         from app.curation.tasks.filtering_tasks import auto_annotate_dataset_task
-        auto_annotate_dataset_task.delay(str(job.id), ds.id)
-    except Exception as e:
-        logger.warning(f"Could not enqueue auto_annotate_dataset_task via Celery: {e}. Executing inline...")
-        try:
-            from app.handoff.auto_annotate import run_auto_annotate_pipeline
-            run_auto_annotate_pipeline(str(job.id), ds.id)
-        except Exception as e2:
-            logger.error(f"Failed running inline auto_annotate_pipeline: {e2}")
 
-    if current_user_id:
-        audit = AuditEvent(
-            user_id=current_user_id,
-            action="JOB_HANDOFF_TO_ANNOTATION",
-            resource_type="dataset",
-            resource_id=str(ds.id),
-            details={"job_id": str(job.id), "dataset_name": ds.name},
-        )
-        db.add(audit)
+        auto_annotate_dataset_task.delay(str(job_id), result["dataset_id"])
+    except Exception as exc:
+        logger.exception("Could not queue annotation preparation for job %s", job_id)
+        db.refresh(link, with_for_update=True)
+        if link.preparation_status == "QUEUED":
+            link.preparation_status = "ERROR"
+            dataset = db.get(Dataset, result["dataset_id"])
+            if not dataset.current_catalog_version:
+                dataset.catalog_state = "ERROR"
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Could not queue annotation preparation. Retry the handoff.") from exc
 
-    db.commit()
-    db.refresh(ds)
-
-    logger.info(f"Successfully handed off Job {job.id} -> Dataset {ds.id} ({ds.name})")
-
-    return {
-        "status": "ok",
-        "is_new": True,
-        "dataset_id": ds.id,
-        "dataset_name": ds.name,
-        "job_id": job.id,
-        "catalog_scan_job_id": None,
-        "message": f"Successfully created Dataset '{ds.name}' and enqueued auto-annotation pipeline",
-    }
+    return {**result, "message": "Annotation preparation queued."}
 
 
 def get_job_handoff_status(db: Session, job_id: uuid.UUID) -> Optional[DatasetSource]:
-    return db.query(DatasetSource).filter(DatasetSource.job_id == job_id).first()
-
-
-def get_dataset_source_job(db: Session, dataset_id: int) -> Optional[DatasetSource]:
-    return db.query(DatasetSource).filter(DatasetSource.dataset_id == dataset_id).first()
+    return db.query(DatasetSource).filter(DatasetSource.job_id == job_id).order_by(DatasetSource.id).first()

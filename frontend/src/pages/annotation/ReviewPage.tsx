@@ -74,7 +74,7 @@ export function ReviewPage() {
   }
 
   const pendingItems = items.filter((i) =>
-    ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED'].includes(i.item_state)
+    ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'RE_SUBMITTED'].includes(i.item_state)
   )
   const rejectedItems = items.filter((i) => i.item_state === 'REJECTED')
 
@@ -89,7 +89,7 @@ export function ReviewPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         {error && (
           <div className="rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
             {error}
@@ -195,7 +195,14 @@ export function ReviewPage() {
                   {pendingItems.map((it) => (
                     <TableRow key={it.item_id}>
                       <TableCell className="font-mono text-xs max-w-xs truncate">
-                        {it.file_path}
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate">{it.file_path}</span>
+                          {it.item_state === 'RE_SUBMITTED' && (
+                            <Badge variant="outline" className="bg-amber-500/15 text-amber-700 border-amber-500/40 text-[10px]">
+                              Re-Submitted
+                            </Badge>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell>{it.annotator_username}</TableCell>
                       <TableCell>#{it.assignment_id}</TableCell>

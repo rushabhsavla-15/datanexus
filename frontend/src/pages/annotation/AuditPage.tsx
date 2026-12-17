@@ -19,7 +19,7 @@ export function AuditPage() {
     <>
       <Topbar title="Security & Audit Logs" />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         <Card>
           <CardHeader>
             <CardTitle className="text-lg">Immutable Audit Trail</CardTitle>

@@ -170,7 +170,7 @@ export function NasStorageConfigFields({
 
   return (
     <Card className="gap-3 p-4">
-      <CardHeader className="flex-row items-center justify-between p-0">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 p-0">
         <div className="flex items-center gap-2">
           <HardDriveIcon className="size-4 text-primary" />
           <CardTitle className="text-sm">NAS Storage Destination</CardTitle>
@@ -470,8 +470,8 @@ export function NasStorageConfigFields({
                         )}
                       </div>
 
-                      <DialogFooter className="flex flex-col sm:flex-row items-center justify-between gap-2 pt-2 border-t">
-                        <div className="text-xs text-muted-foreground truncate max-w-xs">
+                      <DialogFooter className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t">
+                        <div className="min-w-0 max-w-full wrap-anywhere text-xs text-muted-foreground">
                           Selected: <span className="font-mono text-foreground font-medium">{currentBrowsePath || '(Root)'}</span>
                         </div>
                         <div className="flex items-center gap-2">

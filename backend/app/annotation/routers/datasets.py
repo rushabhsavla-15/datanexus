@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
@@ -26,50 +27,108 @@ router = APIRouter(prefix="/datasets", tags=["Datasets & Catalog"])
 
 @router.get("/overview")
 def get_datasets_overview(
+    project_id: Optional[str] = None,
     current_user: User = Depends(require_role(["ADMIN", "MANAGER"])),
     db: Session = Depends(get_db),
 ):
     """Return aggregated annotation metrics, per-dataset summaries with assignments, and pending approvals."""
-    total_projects = db.query(Dataset).count()
-    total_images = db.query(DatasetFile).filter(DatasetFile.category == "IMAGE").count()
-    assigned_images = db.query(ActiveImageClaim).count()
+    import uuid as _uuid
+
+    ds_query = db.query(Dataset)
+    if project_id:
+        try:
+            pid = _uuid.UUID(project_id)
+            ds_query = ds_query.filter(Dataset.project_id == pid)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid project_id")
+
+    datasets = ds_query.order_by(Dataset.id.desc()).all()
+    ds_ids = [d.id for d in datasets]
+
+    total_projects = len(datasets)
+    if ds_ids:
+        total_images = (
+            db.query(DatasetFile)
+            .filter(DatasetFile.dataset_id.in_(ds_ids), DatasetFile.category == "IMAGE")
+            .count()
+        )
+        assigned_images = (
+            db.query(func.count(ActiveImageClaim.file_id))
+            .join(DatasetFile, ActiveImageClaim.file_id == DatasetFile.id)
+            .filter(DatasetFile.dataset_id.in_(ds_ids))
+            .scalar()
+            or 0
+        )
+    else:
+        total_images = 0
+        assigned_images = 0
     completed_states = [
         "VERIFIED_COMPLETE",
         "COMPLETED",
         "SUBMITTED",
+        "RE_SUBMITTED",
         "UPLOAD_PENDING",
         "BACKGROUND_DECLARED",
         "BACKGROUND_REVIEW",
         "BACKGROUND_APPROVED",
     ]
-    completed_images = (
-        db.query(AssignmentItem).filter(AssignmentItem.item_state.in_(completed_states)).count()
-    )
+    if ds_ids:
+        completed_images = (
+            db.query(func.count(AssignmentItem.id))
+            .join(DatasetFile, AssignmentItem.file_id == DatasetFile.id)
+            .filter(DatasetFile.dataset_id.in_(ds_ids), AssignmentItem.item_state.in_(completed_states))
+            .scalar()
+            or 0
+        )
+    else:
+        completed_images = 0
     available_images = max(0, total_images - assigned_images - completed_images)
 
+    assign_filter = Assignment.dataset_id.in_(ds_ids) if ds_ids else False
     stats = {
         "total_projects": total_projects,
         "total_images": total_images,
         "available_images": available_images,
         "assigned_images": assigned_images,
         "completed_images": completed_images,
-        "active_assignments": db.query(Assignment)
-        .filter(Assignment.status.in_(["READY", "IN_PROGRESS", "PREPARING"]))
-        .count(),
+        "active_assignments": (
+            db.query(Assignment)
+            .filter(assign_filter, Assignment.status.in_(["READY", "IN_PROGRESS", "PREPARING"]))
+            .count()
+            if ds_ids
+            else 0
+        ),
         "verified_complete": completed_images,
-        "in_progress": db.query(AssignmentItem)
-        .filter(AssignmentItem.item_state.in_(["PENDING", "DOWNLOADING", "ANNOTATING"]))
-        .count(),
-        "review_count": db.query(AssignmentItem)
-        .filter(AssignmentItem.item_state.in_(["FAILED", "CONFLICT"]))
-        .count(),
+        "in_progress": (
+            db.query(func.count(AssignmentItem.id))
+            .join(DatasetFile, AssignmentItem.file_id == DatasetFile.id)
+            .filter(
+                DatasetFile.dataset_id.in_(ds_ids),
+                AssignmentItem.item_state.in_(["PENDING", "DOWNLOADING", "ANNOTATING"]),
+            )
+            .scalar()
+            or 0
+            if ds_ids
+            else 0
+        ),
+        "review_count": (
+            db.query(func.count(AssignmentItem.id))
+            .join(DatasetFile, AssignmentItem.file_id == DatasetFile.id)
+            .filter(
+                DatasetFile.dataset_id.in_(ds_ids),
+                AssignmentItem.item_state.in_(["FAILED", "CONFLICT"]),
+            )
+            .scalar()
+            or 0
+            if ds_ids
+            else 0
+        ),
         "active_annotators": db.query(User)
         .filter(User.role == "ANNOTATOR", User.is_active.is_(True))
         .count(),
     }
 
     users_map = {u.id: u.username for u in db.query(User).all()}
-    datasets = db.query(Dataset).order_by(Dataset.id.desc()).all()
 
     projects = []
     for ds in datasets:
@@ -95,7 +154,25 @@ def get_datasets_overview(
             .scalar()
             or 0
         )
-        ds_available = max(0, ds_total - ds_assigned - ds_completed)
+        has_claim = exists().where(ActiveImageClaim.file_id == DatasetFile.id)
+        is_complete = exists().where(
+            and_(
+                AssignmentItem.file_id == DatasetFile.id,
+                AssignmentItem.item_state == "VERIFIED_COMPLETE",
+            )
+        )
+        ds_available = (
+            db.query(func.count(DatasetFile.id))
+            .filter(
+                DatasetFile.dataset_id == ds.id,
+                DatasetFile.category == "IMAGE",
+                DatasetFile.file_state == "ELIGIBLE",
+                ~has_claim,
+                ~is_complete,
+            )
+            .scalar()
+            or 0
+        )
         progress = int((ds_completed / ds_total) * 100) if ds_total > 0 else 0
 
         project_assignments = []
@@ -157,9 +234,14 @@ def get_datasets_overview(
 
     pending_completions_rows = (
         db.query(Assignment)
-        .filter(Assignment.status.in_(["SUBMITTED_FOR_REVIEW", "COMPLETION_REQUESTED"]))
+        .filter(
+            Assignment.dataset_id.in_(ds_ids) if ds_ids else False,
+            Assignment.status.in_(["SUBMITTED_FOR_REVIEW", "COMPLETION_REQUESTED"]),
+        )
         .order_by(Assignment.updated_at.desc())
         .all()
+        if ds_ids
+        else []
     )
     ds_map = {d.id: d.title or d.name for d in datasets}
     pending_completions = [
@@ -199,16 +281,21 @@ def register_dataset(
     current_user: User = Depends(require_role(["ADMIN", "MANAGER"])),
     db: Session = Depends(get_db),
 ):
-    existing = db.query(Dataset).filter(Dataset.name == req.name).first()
-    if existing:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Dataset name already exists")
+    clean_name = req.name.strip()
+    if db.query(Dataset).filter(Dataset.name == clean_name).first():
+        base_name = clean_name
+        idx = 2
+        while db.query(Dataset).filter(Dataset.name == clean_name).first():
+            clean_name = f"{base_name}_{idx}"
+            idx += 1
 
     remote_name = (req.remote_name or "").strip() or settings.DEFAULT_REMOTE_NAME
     remote_path = req.remote_path.strip()
 
     ds = Dataset(
-        title=(req.title or "").strip() or req.name.replace("_", " ").title(),
-        name=req.name.strip(),
+        project_id=req.project_id,
+        title=(req.title or "").strip() or clean_name.replace("_", " ").title(),
+        name=clean_name,
         description=(req.description or "").strip() or None,
         assigned_under=(req.assigned_under or "").strip() or current_user.username,
         project_status=(req.project_status or "ACTIVE").strip(),
@@ -408,11 +495,28 @@ def get_dataset_file_content(
     return FileResponse(file_path, media_type=media_type or "application/octet-stream")
 
 
+def _has_annotation_json(img_normalized_path: str, json_paths: set[str]) -> bool:
+    img_p = Path(img_normalized_path)
+    stem = img_p.stem
+    cand_rels = (
+        str(img_p.with_suffix(".json")).lstrip("./"),
+        str(img_p.parent / "annotations" / f"{stem}.json").lstrip("./"),
+        (
+            str(img_p.parent.parent / "annotations" / f"{stem}.json")
+            if str(img_p.parent) != "."
+            else f"annotations/{stem}.json"
+        ).lstrip("./"),
+        f"annotations/{stem}.json",
+    )
+    return any(c in json_paths for c in cand_rels)
+
+
 @router.get("/{dataset_id}/eligible-count")
 def get_eligible_count(
     dataset_id: int,
     scope: str = "",
     scope_type: str = "RECURSIVE",
+    requested_count: Optional[int] = Query(default=None, ge=1),
     current_user: User = Depends(require_role(["ADMIN", "MANAGER"])),
     db: Session = Depends(get_db),
 ):
@@ -425,7 +529,7 @@ def get_eligible_count(
         )
     )
 
-    query = db.query(func.count(DatasetFile.id)).filter(
+    query = db.query(DatasetFile.normalized_path).filter(
         DatasetFile.dataset_id == dataset_id,
         DatasetFile.category == "IMAGE",
         DatasetFile.file_state == "ELIGIBLE",
@@ -449,8 +553,39 @@ def get_eligible_count(
         if scope_type.upper() == "DIRECT":
             query = query.filter(~DatasetFile.normalized_path.like("%/%"))
 
-    available_count = query.scalar() or 0
-    return {"dataset_id": dataset_id, "scope": norm_scope, "scope_type": scope_type, "eligible_count": available_count}
+    eligible_paths = [
+        p for (p,) in query.order_by(DatasetFile.normalized_path.asc()).all()
+    ]
+    available_count = len(eligible_paths)
+
+    json_paths = {
+        p.lstrip("./")
+        for (p,) in db.query(DatasetFile.normalized_path)
+        .filter(DatasetFile.dataset_id == dataset_id, DatasetFile.category == "JSON")
+        .all()
+    }
+
+    annotated_flags = [_has_annotation_json(p, json_paths) for p in eligible_paths]
+    annotated_count = sum(1 for has_ann in annotated_flags if has_ann)
+    unannotated_count = available_count - annotated_count
+
+    if requested_count is not None:
+        selected_flags = annotated_flags[:requested_count]
+    else:
+        selected_flags = annotated_flags
+    selected_annotated_count = sum(1 for has_ann in selected_flags if has_ann)
+    selected_unannotated_count = len(selected_flags) - selected_annotated_count
+
+    return {
+        "dataset_id": dataset_id,
+        "scope": norm_scope,
+        "scope_type": scope_type,
+        "eligible_count": available_count,
+        "annotated_count": annotated_count,
+        "unannotated_count": unannotated_count,
+        "selected_annotated_count": selected_annotated_count,
+        "selected_unannotated_count": selected_unannotated_count,
+    }
 
 
 @router.post("/{dataset_id}/consolidate")

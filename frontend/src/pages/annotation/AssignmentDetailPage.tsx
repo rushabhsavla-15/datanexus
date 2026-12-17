@@ -69,7 +69,7 @@ export function AssignmentDetailPage() {
   const [inspectLoading, setInspectLoading] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
   const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number }>({ w: 640, h: 480 })
-  const [activeBucket, setActiveBucket] = useState<'pending' | 'accepted' | 'rejected' | 'dumped'>('pending')
+  const [activeBucket, setActiveBucket] = useState<'pending' | 'accepted' | 'rejected' | 'sent_back' | 'dumped'>('pending')
 
   const openInspector = async (item: AssignmentItem) => {
     setInspectLoading(true)
@@ -154,18 +154,26 @@ export function AssignmentDetailPage() {
     return <div className="p-8 text-center text-muted-foreground">Loading assignment details...</div>
   }
 
-  const doneStates = new Set(['SUBMITTED', 'UPLOAD_PENDING', 'VERIFIED_COMPLETE', 'COMPLETED', 'BACKGROUND_DECLARED'])
-  const pendingReviewStates = new Set(['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'FAILED'])
+  const doneStates = new Set(['SUBMITTED', 'UPLOAD_PENDING', 'VERIFIED_COMPLETE', 'COMPLETED', 'BACKGROUND_DECLARED', 'RE_SUBMITTED'])
+  const pendingReviewStates = new Set(['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'FAILED', 'RE_SUBMITTED'])
   const acceptedStates = new Set(['VERIFIED_COMPLETE', 'COMPLETED'])
+  const isSentBackItem = (i: AssignmentItem) =>
+    (i.item_state || i.status || '').toUpperCase() === 'ANNOTATING' && Boolean((i.error || '').trim())
+  const annotatorLabel =
+    assignment?.assignee_username || (assignment?.annotator_id ? `Annotator #${assignment.annotator_id}` : 'Annotator')
   const completedItems = items.filter((i) => doneStates.has((i.item_state || i.status || '').toUpperCase())).length
   const acceptedItems = items.filter((i) => acceptedStates.has((i.item_state || '').toUpperCase())).length
   const dumpedItems = items.filter((i) => (i.item_state || '').toUpperCase() === 'DUMPED').length
   const rejectedItems = items.filter((i) => (i.item_state || '').toUpperCase() === 'REJECTED').length
-  const pendingReviewItems = items.filter((i) => ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED'].includes((i.item_state || '').toUpperCase())).length
+  const sentBackItems = items.filter(isSentBackItem).length
+  const pendingReviewItems = items.filter((i) =>
+    ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'RE_SUBMITTED'].includes((i.item_state || '').toUpperCase())
+  ).length
   const visibleItems = items.filter((i) => {
     const st = (i.item_state || i.status || 'PENDING').toUpperCase()
     if (activeBucket === 'accepted') return acceptedStates.has(st)
     if (activeBucket === 'rejected') return st === 'REJECTED'
+    if (activeBucket === 'sent_back') return isSentBackItem(i)
     if (activeBucket === 'dumped') return st === 'DUMPED'
     return pendingReviewStates.has(st)
   })
@@ -207,10 +215,19 @@ export function AssignmentDetailPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => runAction(() => denyAssignmentCompletion(id), 'Return this assignment to the annotator for rework?')}
+                  onClick={async () => {
+                    const reason = prompt('Enter mandatory rejection reason & instructions:')
+                    if (reason === null) return
+                    if (!reason.trim()) {
+                      alert('Rejection comment is mandatory.')
+                      return
+                    }
+                    await runAction(() => denyAssignmentCompletion(id, reason.trim()))
+                    setActiveBucket('rejected')
+                  }}
                   disabled={actionBusy}
                 >
-                  <XCircleIcon className="mr-1.5 size-3.5" /> Deny
+                  <XCircleIcon className="mr-1.5 size-3.5" /> Reject
                 </Button>
               </>
             )}
@@ -248,7 +265,7 @@ export function AssignmentDetailPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         {error && (
           <div className="rounded-md bg-destructive/15 p-4 text-sm text-destructive">{error}</div>
         )}
@@ -317,17 +334,19 @@ export function AssignmentDetailPage() {
         )}
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
             <CardTitle className="text-lg">
               {activeBucket === 'pending'
                 ? `Pending Review (${visibleItems.length})`
                 : activeBucket === 'accepted'
                 ? `Accepted (${acceptedItems})`
+                : activeBucket === 'sent_back'
+                ? `Sent back to ${annotatorLabel} (${sentBackItems})`
                 : activeBucket === 'dumped'
                 ? `Dumped (${dumpedItems})`
                 : `Rejected (${rejectedItems})`}
             </CardTitle>
-            <div className="flex items-center gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
               <Button
                 size="sm"
                 variant={activeBucket === 'pending' ? 'default' : 'outline'}
@@ -351,11 +370,50 @@ export function AssignmentDetailPage() {
               </Button>
               <Button
                 size="sm"
+                variant={activeBucket === 'sent_back' ? 'default' : 'outline'}
+                onClick={() => setActiveBucket('sent_back')}
+              >
+                Sent back to {annotatorLabel} ({sentBackItems})
+              </Button>
+              <Button
+                size="sm"
                 variant={activeBucket === 'dumped' ? 'default' : 'outline'}
                 onClick={() => setActiveBucket('dumped')}
               >
                 <Trash2Icon className="mr-1 size-3.5" /> Dumped ({dumpedItems})
               </Button>
+              {activeBucket === 'pending' && visibleItems.length > 0 && (
+                <>
+                  <Button
+                    size="sm"
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                    disabled={actionBusy}
+                    onClick={async () => {
+                      await runAction(() => approveAssignmentCompletion(id))
+                      setActiveBucket('accepted')
+                    }}
+                  >
+                    <CheckCircle2Icon className="mr-1.5 size-3.5" /> Accept All
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={actionBusy}
+                    onClick={async () => {
+                      const reason = prompt('Enter mandatory rejection reason & instructions:')
+                      if (reason === null) return
+                      if (!reason.trim()) {
+                        alert('Rejection comment is mandatory.')
+                        return
+                      }
+                      await runAction(() => denyAssignmentCompletion(id, reason.trim()))
+                      setActiveBucket('rejected')
+                    }}
+                  >
+                    <XCircleIcon className="mr-1.5 size-3.5" /> Reject All
+                  </Button>
+                </>
+              )}
               {activeBucket === 'rejected' && rejectedItems > 0 && (
                 <Button
                   size="sm"
@@ -366,7 +424,8 @@ export function AssignmentDetailPage() {
                       setActionBusy(true)
                       const res = await dispatchRejectedToAnnotator(id)
                       await loadData()
-                      alert(`Sent ${res.dispatched_count} rejected image(s) back to ${assignment?.assignee_username || `Annotator #${res.annotator_id}`} for correction!`)
+                      setActiveBucket('sent_back')
+                      alert(`Sent ${res.dispatched_count} rejected image(s) back to ${annotatorLabel} for correction!`)
                     } catch (err: unknown) {
                       alert(err instanceof Error ? err.message : 'Failed to send rejected images back')
                     } finally {
@@ -386,6 +445,10 @@ export function AssignmentDetailPage() {
                   ? 'All submitted images in this batch have been reviewed. Check the Accepted or Rejected tabs.'
                   : activeBucket === 'accepted'
                   ? 'No accepted images in this batch yet.'
+                  : activeBucket === 'sent_back'
+                  ? `No images currently sent back to ${annotatorLabel}.`
+                  : activeBucket === 'dumped'
+                  ? 'No dumped images in this batch.'
                   : 'No rejected images in this batch.'}
               </div>
             ) : (
@@ -402,7 +465,8 @@ export function AssignmentDetailPage() {
                 <TableBody>
                   {visibleItems.map((item) => {
                     const state = (item.item_state || item.status || 'PENDING').toUpperCase()
-                    const canReview = ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'VERIFIED_COMPLETE', 'COMPLETED'].includes(state)
+                    const canReview = ['SUBMITTED', 'UPLOAD_PENDING', 'BACKGROUND_DECLARED', 'RE_SUBMITTED', 'VERIFIED_COMPLETE', 'COMPLETED'].includes(state)
+                    const sentBack = isSentBackItem(item)
                     return (
                     <TableRow key={item.id}>
                       <TableCell className="font-mono text-xs">{item.file_id}</TableCell>
@@ -427,8 +491,19 @@ export function AssignmentDetailPage() {
                               ? 'secondary'
                               : 'outline'
                           }
+                          className={
+                            state === 'RE_SUBMITTED'
+                              ? 'bg-amber-500/15 text-amber-700 border-amber-500/40'
+                              : sentBack
+                              ? 'bg-blue-500/15 text-blue-700 border-blue-500/40'
+                              : undefined
+                          }
                         >
-                          {state}
+                          {state === 'RE_SUBMITTED'
+                            ? 'Re-Submitted'
+                            : sentBack
+                            ? `Sent back to ${annotatorLabel}`
+                            : state}
                         </Badge>
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground max-w-xs truncate">
@@ -455,7 +530,7 @@ export function AssignmentDetailPage() {
 
       {/* Visual Annotation & JSON Inspector Modal */}
       <Dialog open={Boolean(inspectPayload || inspectLoading || inspectError)} onOpenChange={(open) => !open && closeInspector()}>
-        <DialogContent className="max-w-6xl w-[calc(100vw-2rem)] max-h-[92vh] overflow-y-auto">
+        <DialogContent className="max-w-6xl">
           <DialogHeader>
             <DialogTitle className="text-base font-semibold truncate">
               {inspectPayload?.file_path || 'Annotation Inspector'}
@@ -482,7 +557,7 @@ export function AssignmentDetailPage() {
                       <img
                         src={inspectImageUrl}
                         alt={inspectPayload.file_path}
-                        className="block max-h-[65vh] w-auto h-auto"
+                        className="block max-h-[65dvh] max-w-full w-auto h-auto"
                         onLoad={(e) => {
                           const im = e.currentTarget
                           if (im.naturalWidth && im.naturalHeight) {

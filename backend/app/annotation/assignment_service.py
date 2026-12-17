@@ -53,6 +53,8 @@ def create_atomic_assignment(
     idempotency_key: Optional[str] = None,
     batch_size: Optional[int] = None,
     allow_partial: bool = False,
+    selected_file_ids: Optional[List[int]] = None,
+    commit: bool = True,
 ) -> Assignment:
     """
     Atomically allocate an exact number of eligible images to an annotator.
@@ -107,6 +109,9 @@ def create_atomic_assignment(
         )
     )
 
+    if selected_file_ids is not None:
+        query = query.filter(DatasetFile.id.in_(selected_file_ids))
+
     # Apply folder scope
     if norm_scope:
         if scope_type.upper() == "DIRECT":
@@ -140,6 +145,9 @@ def create_atomic_assignment(
 
     # Fetch candidates limited to requested count
     candidates: List[DatasetFile] = query.limit(requested_count).all()
+    if selected_file_ids is not None:
+        file_positions = {file_id: index for index, file_id in enumerate(selected_file_ids)}
+        candidates.sort(key=lambda file: file_positions[file.id])
 
     if not candidates:
         db.rollback()
@@ -173,9 +181,13 @@ def create_atomic_assignment(
     db.add(assignment)
     db.flush()  # populate assignment.id
 
-    # Automatically set NAS subdirectory under main dataset directory with annotator name
-    nas_main_dir = dataset.remote_path.strip("/") if dataset.remote_path else settings.ANNOTATION_WORKSPACE_ROOT
-    assignment.workspace_path = f"{nas_main_dir}/{annotator.username}/assignment_{assignment.id}"
+    from app.annotation.nas_service import is_local_dataset_path
+
+    nas_main_dir = dataset.remote_path or settings.ANNOTATION_WORKSPACE_ROOT
+    if is_local_dataset_path(nas_main_dir):
+        assignment.workspace_path = f"{nas_main_dir.rstrip('/')}/{annotator.username}/assignment_{assignment.id}"
+    else:
+        assignment.workspace_path = f"{annotator.username}/assignment_{assignment.id}"
 
     # 7. Create assignment items and active claims
     now_utc = datetime.now(timezone.utc)
@@ -229,8 +241,11 @@ def create_atomic_assignment(
     db.add(audit)
 
     try:
-        db.commit()
-        db.refresh(assignment)
+        if commit:
+            db.commit()
+            db.refresh(assignment)
+        else:
+            db.flush()
         return assignment
     except IntegrityError as exc:
         db.rollback()
@@ -317,7 +332,103 @@ def restore_assignment_workspace(db: Session, assignment: Assignment) -> bool:
     has_images_prefix = bool(sample_file and sample_file.normalized_path.startswith("images/"))
     target_rel_path = f"{clean_remote_path}/images" if has_images_prefix else clean_remote_path
 
-    if is_real_rclone:
+    nas_cfg = None
+    try:
+        from app.curation.services.nas_config_service import NasConfigService
+        nas_svc = NasConfigService(db)
+        nas_cfg = nas_svc.get()
+    except Exception:
+        nas_cfg = None
+
+    if not local_dataset and nas_cfg is not None:
+        from app.curation.connectors.nas.base import open_client
+
+        # Build lookup of original JSON normalized_paths in this dataset (e.g. annotations/<stem>.json)
+        json_orig_by_stem = {
+            Path(jb).stem: jp
+            for jp, jb in db.query(DatasetFile.normalized_path, DatasetFile.basename)
+            .filter(DatasetFile.dataset_id == dataset.id, DatasetFile.category == "JSON")
+            .all()
+        }
+
+        try:
+            with open_client(nas_svc.params_for(nas_cfg)) as client:
+                sftp = getattr(client, "_sftp", None)
+                abs_fn = getattr(client, "_abs", None)
+                created_dirs: set[str] = set()
+
+                def _ensure_sftp_dir(abs_dir: str) -> None:
+                    if not sftp or abs_dir in created_dirs or abs_dir in ("", "/"):
+                        return
+                    parts = [p for p in abs_dir.split("/") if p]
+                    cur = ""
+                    for part in parts:
+                        cur = f"{cur}/{part}"
+                        if cur in created_dirs:
+                            continue
+                        try:
+                            sftp.stat(cur)
+                        except IOError:
+                            try:
+                                sftp.mkdir(cur)
+                            except IOError:
+                                pass
+                        created_dirs.add(cur)
+
+                def _move_nas_tree(src_root_rel: str, dst_root_rel: str, respect_json_orig: bool = False) -> None:
+                    src_norm = src_root_rel.strip("/")
+                    if not client.exists(src_norm):
+                        return
+                    for rf in client.walk(rel=src_norm, recursive=True):
+                        if Path(rf.path).name == "manifest.json":
+                            continue
+                        rel_part = rf.path[len(src_norm):].lstrip("/") if rf.path.startswith(src_norm) else rf.path
+                        if respect_json_orig and has_images_prefix and rel_part.startswith("images/"):
+                            rel_part = rel_part[len("images/"):]
+
+                        dest_rel = f"{dst_root_rel.strip('/')}/{rel_part.lstrip('/')}"
+                        if respect_json_orig and Path(rel_part).suffix.lower() == ".json":
+                            stem = Path(rel_part).stem
+                            if stem in json_orig_by_stem:
+                                dest_rel = f"{clean_remote_path}/{json_orig_by_stem[stem].lstrip('/')}"
+
+                        if sftp is not None and abs_fn is not None:
+                            abs_src = abs_fn(rf.path)
+                            abs_dst = abs_fn(dest_rel)
+                            _ensure_sftp_dir(str(Path(abs_dst).parent))
+                            try:
+                                sftp.stat(abs_dst)
+                                # Destination already exists; remove duplicate staged file
+                                try:
+                                    sftp.remove(abs_src)
+                                except IOError:
+                                    pass
+                            except IOError:
+                                try:
+                                    sftp.rename(abs_src, abs_dst)
+                                except IOError:
+                                    pass
+
+                _move_nas_tree(f"{assignment.workspace_path}/images", target_rel_path, respect_json_orig=True)
+                _move_nas_tree(f"{assignment.workspace_path}/masks", f"{clean_remote_path}/masks")
+                _move_nas_tree(f"{assignment.workspace_path}/annotations", f"{clean_remote_path}/annotations")
+                _move_nas_tree(assignment.workspace_path, target_rel_path, respect_json_orig=True)
+
+                try:
+                    client.rmtree(assignment.workspace_path.strip("/"))
+                except Exception:
+                    pass
+                annotator_parent = str(Path(assignment.workspace_path.strip("/")).parent.as_posix())
+                if annotator_parent and annotator_parent not in (".", "/", clean_remote_path):
+                    try:
+                        if not client.list_dir(annotator_parent):
+                            client.rmdir(annotator_parent)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning(f"NasConfigService workspace restore note for assignment {assignment.id}: {exc}")
+
+    elif is_real_rclone:
         remote_ws_images = f"{dataset.remote_name}:{assignment.workspace_path}/images"
         # Use _restore remote section to prevent Rclone's overlapping remotes restriction
         restore_dest = f"{dataset.remote_name}_restore:{target_rel_path}"
@@ -545,7 +656,103 @@ def restore_and_cleanup_dataset(db: Session, dataset_id: int):
         not is_local_dataset_path(dataset.remote_path)
         and bool(dataset.remote_name and os.path.exists(config_path) and os.path.getsize(config_path) > 0)
     )
-    if is_real_rclone:
+    nas_cfg = None
+    try:
+        from app.curation.services.nas_config_service import NasConfigService
+        nas_svc = NasConfigService(db)
+        nas_cfg = nas_svc.get()
+    except Exception:
+        nas_cfg = None
+
+    if not local_dataset and nas_cfg is not None:
+        from app.curation.connectors.nas.base import open_client
+
+        # Build lookup of original JSON normalized_paths in this dataset (e.g. annotations/<stem>.json)
+        json_orig_by_stem = {
+            Path(jb).stem: jp
+            for jp, jb in db.query(DatasetFile.normalized_path, DatasetFile.basename)
+            .filter(DatasetFile.dataset_id == dataset.id, DatasetFile.category == "JSON")
+            .all()
+        }
+
+        try:
+            with open_client(nas_svc.params_for(nas_cfg)) as client:
+                sftp = getattr(client, "_sftp", None)
+                abs_fn = getattr(client, "_abs", None)
+                created_dirs: set[str] = set()
+
+                def _ensure_sftp_dir(abs_dir: str) -> None:
+                    if not sftp or abs_dir in created_dirs or abs_dir in ("", "/"):
+                        return
+                    parts = [p for p in abs_dir.split("/") if p]
+                    cur = ""
+                    for part in parts:
+                        cur = f"{cur}/{part}"
+                        if cur in created_dirs:
+                            continue
+                        try:
+                            sftp.stat(cur)
+                        except IOError:
+                            try:
+                                sftp.mkdir(cur)
+                            except IOError:
+                                pass
+                        created_dirs.add(cur)
+
+                def _move_nas_tree(src_root_rel: str, dst_root_rel: str, respect_json_orig: bool = False) -> None:
+                    src_norm = src_root_rel.strip("/")
+                    if not client.exists(src_norm):
+                        return
+                    for rf in client.walk(rel=src_norm, recursive=True):
+                        if Path(rf.path).name == "manifest.json":
+                            continue
+                        rel_part = rf.path[len(src_norm):].lstrip("/") if rf.path.startswith(src_norm) else rf.path
+                        if respect_json_orig and has_images_prefix and rel_part.startswith("images/"):
+                            rel_part = rel_part[len("images/"):]
+
+                        dest_rel = f"{dst_root_rel.strip('/')}/{rel_part.lstrip('/')}"
+                        if respect_json_orig and Path(rel_part).suffix.lower() == ".json":
+                            stem = Path(rel_part).stem
+                            if stem in json_orig_by_stem:
+                                dest_rel = f"{clean_remote_path}/{json_orig_by_stem[stem].lstrip('/')}"
+
+                        if sftp is not None and abs_fn is not None:
+                            abs_src = abs_fn(rf.path)
+                            abs_dst = abs_fn(dest_rel)
+                            _ensure_sftp_dir(str(Path(abs_dst).parent))
+                            try:
+                                sftp.stat(abs_dst)
+                                # Destination already exists; remove duplicate staged file
+                                try:
+                                    sftp.remove(abs_src)
+                                except IOError:
+                                    pass
+                            except IOError:
+                                try:
+                                    sftp.rename(abs_src, abs_dst)
+                                except IOError:
+                                    pass
+
+                _move_nas_tree(f"{assignment.workspace_path}/images", target_rel_path, respect_json_orig=True)
+                _move_nas_tree(f"{assignment.workspace_path}/masks", f"{clean_remote_path}/masks")
+                _move_nas_tree(f"{assignment.workspace_path}/annotations", f"{clean_remote_path}/annotations")
+                _move_nas_tree(assignment.workspace_path, target_rel_path, respect_json_orig=True)
+
+                try:
+                    client.rmtree(assignment.workspace_path.strip("/"))
+                except Exception:
+                    pass
+                annotator_parent = str(Path(assignment.workspace_path.strip("/")).parent.as_posix())
+                if annotator_parent and annotator_parent not in (".", "/", clean_remote_path):
+                    try:
+                        if not client.list_dir(annotator_parent):
+                            client.rmdir(annotator_parent)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning(f"NasConfigService workspace restore note for assignment {assignment.id}: {exc}")
+
+    elif is_real_rclone:
         try:
             list_cmd = [
                 settings.RCLONE_BIN,
@@ -608,14 +815,38 @@ def cancel_assignment(db: Session, assignment_id: int, user_id: int) -> Assignme
 
     assignment.status = "CANCELLED"
 
-    # Remove active claims associated with this assignment
-    db.query(ActiveImageClaim).filter(ActiveImageClaim.assignment_id == assignment_id).delete()
+    # Collect non-verified file IDs in this assignment so we can reliably restore DatasetFile.file_state
+    unfinished_file_ids = [
+        row.file_id
+        for row in db.query(AssignmentItem.file_id)
+        .filter(
+            AssignmentItem.assignment_id == assignment_id,
+            AssignmentItem.item_state != "VERIFIED_COMPLETE",
+        )
+        .all()
+    ]
+
+    # Release active claims and reset DatasetFile.file_state = ELIGIBLE
+    release_assignment_claims(db, assignment_id)
+    if unfinished_file_ids:
+        still_claimed = {
+            row.file_id
+            for row in db.query(ActiveImageClaim.file_id)
+            .filter(ActiveImageClaim.file_id.in_(unfinished_file_ids))
+            .all()
+        }
+        to_release = [fid for fid in unfinished_file_ids if fid not in still_claimed]
+        if to_release:
+            db.query(DatasetFile).filter(DatasetFile.id.in_(to_release)).update(
+                {DatasetFile.file_state: "ELIGIBLE"},
+                synchronize_session=False,
+            )
 
     # Update unfinished item states to CANCELLED
     db.query(AssignmentItem).filter(
         AssignmentItem.assignment_id == assignment_id,
         AssignmentItem.item_state != "VERIFIED_COMPLETE",
-    ).update({"item_state": "CANCELLED"})
+    ).update({"item_state": "CANCELLED"}, synchronize_session=False)
 
     # Restore uncompleted staged images from workspace back to the dataset directory on NAS
     try:

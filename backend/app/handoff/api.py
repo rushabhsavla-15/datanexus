@@ -20,7 +20,7 @@ def trigger_send_to_annotation(
     current_user: User = Depends(require_role(["DATA_ENGINEER", "SUPER_ADMIN", "ADMIN"])),
     db: Session = Depends(get_db),
 ):
-    """Register a completed sourcing job as an annotation dataset with a catalog scan."""
+    """Queue a completed collection run for annotation preparation."""
     result = send_job_to_annotation(db, job_id, current_user_id=current_user.id)
     return HandoffResponse(**result)
 
@@ -42,4 +42,5 @@ def check_job_handoff_status(
         dataset_id=link.dataset_id,
         dataset_name=ds.name if ds else None,
         created_at=link.created_at,
+        preparation_status=link.preparation_status,
     )

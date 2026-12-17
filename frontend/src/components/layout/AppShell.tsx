@@ -10,7 +10,7 @@ export function AppShell() {
 
   if (isLoading) {
     return (
-      <div className="flex h-screen w-full items-center justify-center">
+      <div className="flex h-dvh w-full items-center justify-center">
         <div className="text-sm text-muted-foreground animate-pulse">Loading platform...</div>
       </div>
     )
@@ -21,10 +21,10 @@ export function AppShell() {
   }
 
   return (
-    <div className="flex h-screen w-full max-w-full overflow-hidden">
-      <Sidebar />
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="flex-1 overflow-y-auto overflow-x-hidden">
+    <div className="flex h-dvh w-full max-w-full overflow-hidden">
+      <Sidebar className="hidden w-64 shrink-0 lg:flex" />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div data-app-scroll className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           {/* Keyed by path so navigating away from a broken route resets
               the boundary instead of staying stuck on the fallback UI. */}
           <ErrorBoundary key={location.pathname}>

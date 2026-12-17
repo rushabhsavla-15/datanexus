@@ -28,6 +28,7 @@ from typing import Sequence
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.curation.domain.nas_video_sequence import nas_media_filename
 from app.curation.connectors.nas.base import NasClient, join_relpath, open_client, NasConnectionParams
 from app.core.config import get_settings
 from app.core.exceptions import ConnectorError, FatalConnectorError, TransientConnectorError
@@ -1063,6 +1064,10 @@ class NasBatchWriter:
                 if local_ann_path and local_ann_path.exists()
                 else None
             )
+
+            final_rel = str(Path(final_rel).with_name(nas_media_filename(asset, local_img_path.name)))
+            if final_ann_rel:
+                final_ann_rel = str(Path(final_ann_rel).with_name(nas_media_filename(asset, local_ann_path.name)))
 
             # Resumption check: does file already exist on NAS with correct size and checksum?
             already_uploaded = False

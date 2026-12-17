@@ -99,10 +99,12 @@ function NeuralHeroCanvas() {
 
     let width = 0
     let height = 0
+    let isDesktop = false
     const resize = () => {
       const parent = canvas.parentElement
       if (!parent) return
       const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      isDesktop = window.matchMedia("(min-width: 64rem)").matches
       width = parent.clientWidth
       height = parent.clientHeight
       canvas.width = Math.max(1, Math.floor(width * dpr))
@@ -129,10 +131,9 @@ function NeuralHeroCanvas() {
     const renderFrame = (now: number) => {
       const t = (now - startTime) * 0.001
       ctx.clearRect(0, 0, width, height)
-      const isDesktop = width >= 1024
 
       // Keep artwork centered inside the visible polygon region (0..58% top, 0..44% bottom on desktop)
-      const sphereCx = isDesktop ? width * 0.45 : width * 0.82
+      const sphereCx = isDesktop ? width * 0.77 : width * 0.82
       const sphereCy = isDesktop ? height * 0.25 : height * 0.18
       const sphereRadius = isDesktop ? Math.min(width, height) * 0.25 : Math.min(width, height) * 0.23
 
@@ -373,7 +374,7 @@ export function LoginPage() {
   }
 
   return (
-    <div className="dn-login-root relative flex min-h-screen w-full flex-col overflow-hidden lg:flex-row">
+    <div className="dn-login-root relative flex min-h-dvh w-full flex-col overflow-hidden lg:flex-row">
       {/* Top-right Dark / Light Mode Toggle */}
       <button
         type="button"
@@ -402,28 +403,30 @@ export function LoginPage() {
       </div>
 
       {/* Left Diagonal Dark-Tech Hero Backdrop */}
-      <div className="dn-login-hero-bg dn-login-hero-clip relative flex w-full flex-col justify-between px-8 py-9 lg:absolute lg:inset-0 lg:px-14 lg:py-12 xl:px-20">
-        <NeuralHeroCanvas />
+      <div className="relative flex w-full min-w-0 flex-col justify-between px-4 py-6 sm:px-8 sm:py-8 lg:w-[48%] lg:px-10 lg:py-10 xl:px-16">
+        <div className="dn-login-hero-bg dn-login-hero-clip absolute inset-y-0 left-0 w-full lg:w-[121%]" aria-hidden="true">
+          <NeuralHeroCanvas />
+        </div>
 
         {/* Top-left Logo (Big Brand Header) */}
-        <div className="dn-login-fade-up relative z-10 flex items-center gap-4">
-          <div className="text-txt-button-invert">
-            <DataNexusMark className="size-14 sm:size-16 lg:size-20" />
+        <div className="dn-login-fade-up relative z-10 flex max-w-full items-center gap-2 sm:gap-4">
+          <div className="shrink-0 text-txt-button-invert">
+            <DataNexusMark className="size-10 sm:size-16 lg:size-20" />
           </div>
           <div className="leading-tight">
-            <div className="text-3xl font-extrabold tracking-tight sm:text-4xl lg:text-5xl">
+            <div className="text-xl font-extrabold tracking-tight sm:text-4xl lg:text-5xl">
               DATA <span className="dn-login-accent">NEXUS</span>
             </div>
           </div>
         </div>
 
         {/* Center 4 Workflow Pillars */}
-        <div className="dn-login-fade-up relative z-10 my-10 w-full lg:my-auto lg:max-w-[44%] lg:pb-16">
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:gap-5">
+        <div className="dn-login-fade-up relative z-10 mt-5 w-full sm:my-8 lg:my-auto lg:max-w-[95%] lg:pb-16">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-2 lg:gap-5 xl:grid-cols-4">
             {FEATURE_PILLARS.map(({ icon: Icon, label }) => (
               <div
                 key={label}
-                className="dn-login-feature-card flex flex-col items-center justify-center rounded-2xl px-4 py-6 text-center lg:px-5 lg:py-7"
+                className="dn-login-feature-card flex flex-col items-center justify-center rounded-2xl px-2 py-3 text-center sm:px-4 sm:py-6 lg:px-5 lg:py-7"
               >
                 <Icon className="dn-login-icon-gradient mb-3.5 size-8 stroke-[1.8] lg:size-9" />
                 <span className="whitespace-pre-line text-sm font-semibold leading-snug lg:text-[15px]">
@@ -438,8 +441,8 @@ export function LoginPage() {
       </div>
 
       {/* Right Column: Centered Sign-In Card */}
-      <div className="relative z-20 flex flex-1 items-center justify-center px-5 py-10 lg:ml-[46%] lg:px-10">
-        <div className="dn-login-card dn-login-fade-up w-full max-w-[clamp(400px,32vw,580px)] rounded-3xl p-8 sm:p-10 lg:p-12">
+      <div className="relative z-20 flex min-w-0 flex-1 items-center justify-center px-3 py-6 sm:px-5 sm:py-10 lg:px-10">
+        <div className="dn-login-card dn-login-fade-up w-full max-w-[clamp(400px,32vw,580px)] rounded-3xl p-5 sm:p-8 lg:p-10">
           {/* Card Header */}
           <div className="flex flex-col items-center text-center">
             <h2 className="text-[clamp(1.65rem,2.1vw,2.25rem)] font-extrabold tracking-tight">Welcome Back!</h2>

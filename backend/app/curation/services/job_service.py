@@ -91,6 +91,10 @@ def _resume_pending_items(
     from app.curation.tasks.orchestration_tasks import on_source_finished
 
     # Dispatch in paced batches to prevent Celery queue saturation and watchdog timeouts
+    if source_type == SourceType.NAS_SHARE and any("video_order" in item.get("external_ref", {}) for item in remaining):
+        # JSONB does not preserve insertion order for the pending-items map.
+        remaining.sort(key=lambda item: item.get("external_ref", {}).get("video_order", float("inf")))
+        max_batch = 1
     batch_to_dispatch = remaining[:max_batch]
 
     group = [celery_app.signature(task_path, args=[job_id, job_source_task_id, item]) for item in batch_to_dispatch]

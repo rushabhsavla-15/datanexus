@@ -211,6 +211,8 @@ def resolve_local_storage_path(
     if mock_base_dir is not None:
         return (mock_base_dir / rel).resolve()
     if local_dataset:
+        if path_str and Path(path_str).is_absolute():
+            return Path(path_str).resolve()
         if rel == "data" or rel.startswith("data/"):
             return (Path("/") / rel).resolve()
         return (Path("/data") / rel).resolve()

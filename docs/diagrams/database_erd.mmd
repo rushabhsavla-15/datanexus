@@ -1,0 +1,20 @@
+erDiagram
+    PROJECTS |o--o{ JOBS : owns
+    JOBS ||--o{ JOB_SOURCE_TASKS : has
+    JOBS ||--o{ ASSETS : gathers
+    JOBS ||--o{ IMAGE_BATCHES : stages
+    IMAGE_BATCHES ||--o{ CANDIDATE_WINDOWS : divides
+    CANDIDATE_WINDOWS ||--o{ CANDIDATE_RESERVATIONS : admits
+    IMAGE_BATCHES ||--o{ NAS_TRANSFER_BATCHES : transfers
+    PROJECTS ||--o{ DATASET_VERSIONS : freezes
+    PROJECTS |o--o{ DATASETS : prepares
+    JOBS ||--o{ DATASET_SOURCES : contributes
+    DATASETS ||--o{ DATASET_SOURCES : receives
+    DATASETS ||--o{ DATASET_FILES : catalogs
+    DATASETS ||--o{ ASSIGNMENTS : scopes
+    USERS ||--o{ ASSIGNMENTS : annotates
+    ASSIGNMENTS ||--o{ ASSIGNMENT_ITEMS : allocates
+    DATASET_FILES ||--o{ ASSIGNMENT_ITEMS : identifies
+    ASSIGNMENTS ||--o{ ANNOTATION_SUBMISSIONS : receives
+    DATASET_FILES ||--o{ ANNOTATION_SUBMISSIONS : labels
+    DATASET_FILES ||--o| ACTIVE_IMAGE_CLAIMS : guards

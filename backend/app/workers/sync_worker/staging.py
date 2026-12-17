@@ -52,8 +52,7 @@ def prepare_assignment_workspace(
     if assignment.workspace_path:
         rel_workspace_dir = assignment.workspace_path
     else:
-        nas_main_dir = dataset.remote_path.strip("/") if dataset and dataset.remote_path else settings.ANNOTATION_WORKSPACE_ROOT
-        rel_workspace_dir = f"{nas_main_dir}/{annotator.username}/assignment_{assignment.id}"
+        rel_workspace_dir = f"{annotator.username}/assignment_{assignment.id}"
 
     # Determine execution mode: Mock directory or real Rclone remote
     if assignment.status == "CANCELLED":
@@ -215,8 +214,7 @@ def prepare_assignment_workspace(
             from app.curation.connectors.nas.base import open_client
 
             clean_remote_path = dataset.remote_path.strip("/")
-            all_have_images_prefix = all(f.normalized_path.startswith("images/") for _, f in items)
-            move_dest_rel = rel_workspace_dir if all_have_images_prefix else f"{rel_workspace_dir}/images"
+            move_dest_rel = rel_workspace_dir
 
             cache_base = Path(os.getenv("CONTROLLER_CACHE_DIR", "/app/work_data/controller_cache")).resolve()
             cache_root = (cache_base / f"assignment_{assignment.id}").resolve()
@@ -265,7 +263,7 @@ def prepare_assignment_workspace(
                 for item, file_record in items:
                     rel_img = file_record.normalized_path.lstrip("/")
                     src_rel = f"{clean_remote_path}/{rel_img}"
-                    dst_rel = f"{move_dest_rel}/{rel_img}"
+                    dst_rel = f"{move_dest_rel}/{Path(rel_img).name}"
                     cache_path = (cache_images / rel_img).resolve()
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -291,7 +289,7 @@ def prepare_assignment_workspace(
                             except IOError:
                                 pass
 
-                    # Download matching pre-existing JSON annotation if present
+                    # Download matching pre-existing JSON annotation if present AND move it into the NAS workspace
                     img_p = Path(rel_img)
                     stem = img_p.stem
                     cand_paths = [
@@ -305,11 +303,35 @@ def prepare_assignment_workspace(
                         matched_json = json_by_stem[stem]
                     if matched_json:
                         dest_json = cache_path.with_suffix(".json")
+                        json_src_rel = f"{clean_remote_path}/{matched_json.lstrip('/')}"
+                        json_dst_rel = str(Path(dst_rel).with_suffix(".json"))
                         if not dest_json.is_file():
-                            json_src_rel = f"{clean_remote_path}/{matched_json.lstrip('/')}"
                             try:
                                 if client.exists(json_src_rel):
                                     client.download(json_src_rel, dest_json)
+                                elif client.exists(json_dst_rel):
+                                    client.download(json_dst_rel, dest_json)
+                            except Exception:
+                                pass
+                        # Move JSON on NAS into annotator workspace alongside the image
+                        if sftp is not None and abs_fn is not None:
+                            abs_json_src = abs_fn(json_src_rel)
+                            abs_json_dst = abs_fn(json_dst_rel)
+                            _ensure_sftp_dir(sftp, str(Path(abs_json_dst).parent))
+                            try:
+                                sftp.stat(abs_json_dst)
+                            except IOError:
+                                try:
+                                    sftp.rename(abs_json_src, abs_json_dst)
+                                except IOError:
+                                    if dest_json.is_file():
+                                        try:
+                                            client.upload(dest_json, json_dst_rel)
+                                        except Exception:
+                                            pass
+                        elif dest_json.is_file() and not client.exists(json_dst_rel):
+                            try:
+                                client.upload(dest_json, json_dst_rel)
                             except Exception:
                                 pass
 
@@ -325,7 +347,7 @@ def prepare_assignment_workspace(
                         "item_id": item.id,
                         "file_id": file_record.id,
                         "ordinal": item.ordinal,
-                        "relative_path": f"images/{rel_img}" if not rel_img.startswith("images/") else rel_img,
+                        "relative_path": rel_img,
                         "size": cache_path.stat().st_size,
                         "fingerprint": file_record.fingerprint,
                     })
@@ -580,20 +602,18 @@ def _fetch_missing_from_curation_nas(
     json_only: bool = False,
 ) -> bool:
     """If a local dataset file was already offloaded to NAS, fetch image and JSON annotation from curation.assets."""
-    import uuid as _uuid
     from sqlalchemy import text
+    from app.curation.domain.nas_video_sequence import catalog_asset_id
     from app.curation.connectors.nas.base import open_client
     from app.curation.services.nas_config_service import NasConfigService
 
-    stem = Path(file_record.basename or file_record.normalized_path).stem
-    try:
-        _uuid.UUID(stem)
-    except ValueError:
+    asset_id = catalog_asset_id(file_record.basename or file_record.normalized_path)
+    if asset_id is None:
         return False
 
     row = db.execute(
         text("SELECT nas_path, annotation_nas_path FROM curation.assets WHERE id = :aid LIMIT 1"),
-        {"aid": stem},
+        {"aid": str(asset_id)},
     ).first()
     if not row:
         return False
@@ -608,7 +628,7 @@ def _fetch_missing_from_curation_nas(
     if not rel_ann and rel_img:
         img_p = Path(rel_img)
         if img_p.parent.name == "images":
-            rel_ann = str(img_p.parent.parent / "annotations" / f"{stem}.json")
+            rel_ann = str(img_p.parent.parent / "annotations" / img_p.with_suffix(".json").name)
 
     if json_only and not rel_ann:
         return False

@@ -1,0 +1,18 @@
+flowchart LR
+    Admin["Administrator and reviewer"] --> UI["React web application"]
+    Annotator["Annotator"] --> Desktop["Tkinter Local App"]
+    UI -->|HTTP and WebSocket| API["FastAPI domain routers"]
+    Desktop -->|Login, assignments, media, submissions| API
+    Desktop -->|Starts editor on local folder| Editor["X-AnyLabeling"]
+    Desktop <--> Workstation["Local images, JSON and SQLite"]
+    Editor <--> Workstation
+    API <--> DB[(PostgreSQL)]
+    API <--> Cache[(Redis)]
+    Cache <--> Workers["Celery queue workers"]
+    Workers <--> DB
+    Sync["Database sync worker"] <--> DB
+    Workers <--> NAS[(NAS)]
+    Sync <--> NAS
+    Sync --> Disk["Server datasets and controller cache"]
+    Disk --> API
+    Workers -->|Inference in filtering worker| Model["SAM model"]

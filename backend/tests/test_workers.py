@@ -93,6 +93,77 @@ def test_celery_app_configuration():
 # Part 2: NasWriterLock Distributed Lock Tests
 # =========================================================================
 
+def test_nas_manifest_keeps_run_frame_order_in_a_shared_folder(tmp_path):
+    from app.curation.connectors.nas.base import NasConnectionParams, open_client
+    from app.curation.tasks.nas_tasks import _collect_run_files
+
+    first, second, other = (uuid.UUID(int=index) for index in (3, 2, 1))
+    oldest_name = "legacy_image.jpg"
+    later_name = f"{second}.jpg"
+    (tmp_path / "project" / "images").mkdir(parents=True)
+    (tmp_path / "project" / "annotations").mkdir()
+    for name in (later_name, f"{other}.jpg", oldest_name):
+        (tmp_path / "project" / "images" / name).write_bytes(b"image")
+        (tmp_path / "project" / "annotations" / Path(name).with_suffix(".json")).write_text("{}")
+    (tmp_path / "project" / "annotations" / f"{first}.json").write_text("{}")
+
+    params = NasConnectionParams(protocol="local", share=str(tmp_path))
+    with open_client(params) as client:
+        images, labels = _collect_run_files(client, "project", {first: 0, second: 1}, {oldest_name: 0})
+
+    assert [Path(entry.path).name for entry in images] == [oldest_name, later_name]
+    assert [Path(entry.path).stem for entry in labels] == [Path(oldest_name).stem, str(second)]
+    assert (tmp_path / "project" / "annotations" / f"{other}.json").is_file()
+
+
+def test_nas_consolidation_preserves_frozen_versions_and_other_runs(tmp_path):
+    from app.curation.connectors.nas.base import NasConnectionParams, open_client
+    from app.curation.tasks.nas_tasks import _consolidate_staged_files
+
+    job_id, asset_id, rejected_id, other_id = (uuid.uuid4() for _ in range(4))
+    project = tmp_path / "project"
+    staging = "batch_001/window_0001"
+    image = f"{staging}/images/{asset_id}.jpg"
+    annotation = f"{staging}/annotations/{asset_id}.json"
+    rejected = f"{staging}/images/{rejected_id}.jpg"
+    manifest = f"{staging}/manifest.json"
+    preserved = {
+        "versions/v1.0/dataset.zip": b"frozen archive",
+        "versions/v1.0/manifest.json": b"version manifest",
+        "exports/archive.zip": b"export archive",
+        "batch_custom/manifest.json": b"manual dataset",
+        f"batch_001/window_0002/images/{other_id}.jpg": b"another run's image",
+        "batch_001/window_0002/manifest.json": b'{"job_id":"another run"}',
+        f"batch_001/window_0002/images/{asset_id}.jpg": b"same filename from another run",
+    }
+    for relative, data in {
+        **preserved,
+        image: b"image",
+        annotation: b"{}",
+        rejected: b"rejected image",
+        manifest: f'{{"job_id":"{job_id}"}}'.encode(),
+    }.items():
+        file = project / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+    (project / "images").mkdir()
+
+    params = NasConnectionParams(protocol="local", share=str(tmp_path))
+    with open_client(params) as client:
+        counts = _consolidate_staged_files(
+            client, "project", job_id, shared_dir=True,
+            accepted_ids={str(asset_id)}, accepted_filenames=set(),
+            prune_ids={str(rejected_id)}, prune_filenames=set(),
+            owned_paths={f"project/{path}" for path in (image, annotation, rejected)},
+        )
+
+    assert counts == (1, 1, 1)
+    assert (project / "images" / f"{asset_id}.jpg").read_bytes() == b"image"
+    assert (project / "annotations" / f"{asset_id}.json").is_file()
+    assert not (project / staging).exists()
+    assert {path: (project / path).read_bytes() for path in preserved} == preserved
+
+
 def test_nas_writer_lock_acquire_and_release(redis_client):
     """Verify lock acquisition, Redis state, and safe release."""
     lock1 = NasWriterLock(ttl_s=10, allow_local_fallback=False)

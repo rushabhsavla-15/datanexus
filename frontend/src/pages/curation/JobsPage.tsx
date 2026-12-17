@@ -48,7 +48,7 @@ export function JobsPage() {
         }
       />
 
-      <div className="flex flex-col gap-4 p-6">
+      <div className="flex flex-col gap-4 page-gutter">
         <div className="flex flex-wrap gap-3">
           <SearchInput
             value={searchInput}

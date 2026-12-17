@@ -158,7 +158,7 @@
 
 @media (min-width: 1024px) {
   .dn-login-hero-clip {
-    clip-path: polygon(0 0, 58% 0, 44% 100%, 0 100%);
+    clip-path: polygon(0 0, 100% 0, 76% 100%, 0 100%);
   }
 }
 

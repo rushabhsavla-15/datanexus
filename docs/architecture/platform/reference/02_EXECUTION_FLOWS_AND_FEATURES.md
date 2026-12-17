@@ -179,5 +179,5 @@ sequenceDiagram
 
 ## 2.5 Workflow 5: Dataset Versioning & Export (`backend/app/project/service.py` & `export_engine.py`)
 
-1. **Trigger:** User clicks Create Version or Export in `ProjectExportTab.tsx` (`POST /api/v1/projects/{project_id}/versions` or `/export`).
+1. The project’s Versions tab sends `POST /api/v1/projects/{project_id}/versions` when a user freezes a dataset version. API clients can request an on-demand archive with `POST /api/v1/projects/{project_id}/export`.
 2. **Processing:** `ProjectService.create_project_version()` / `export_project()` aggregates approved/verified annotations and images for the project, packages them into YOLO/COCO/JSON archive via `export_engine.py`, records an immutable `DatasetVersion` row in `curation.dataset_versions` with `version_tag` and `storage_path`, and exposes `GET /api/v1/projects/{project_id}/versions/{version_id}/download` (`FileResponse`).

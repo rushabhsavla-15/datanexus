@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeftIcon,
@@ -8,7 +8,6 @@ import {
   UserCheckIcon,
   HardDriveIcon,
   DatabaseIcon,
-  FileTextIcon,
   RefreshCwIcon,
   SearchIcon,
   PlayIcon,
@@ -18,17 +17,18 @@ import {
   SparklesIcon,
   SettingsIcon,
   Trash2Icon,
-  DownloadIcon,
+  ClipboardCheckIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Topbar } from '@/components/layout/Topbar'
+import { ManualAssignmentPanel } from '@/components/annotation/ManualAssignmentPanel'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { TableScroll, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
@@ -68,6 +68,7 @@ import {
   listUsers,
   approveAssignmentCompletion,
   denyAssignmentCompletion,
+  sendJobToAnnotation,
   UserRecord,
 } from '@/api/annotation'
 import {
@@ -144,6 +145,8 @@ const TASK_OUTPUT_MAP: Record<string, { output: string; format: string; descript
   },
 }
 
+const DEFAULT_NAS_VIDEO_FPS = 5
+
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
@@ -160,7 +163,8 @@ export function ProjectDetailPage() {
   const [users, setUsers] = useState<UserRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const activeTab = searchParams.get('tab') || 'overview'
+  const requestedTab = searchParams.get('tab')
+  const activeTab = !requestedTab || requestedTab === 'export' ? 'overview' : requestedTab
   const setActiveTab = (tab: string) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
@@ -174,16 +178,16 @@ export function ProjectDetailPage() {
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [sourceFilter] = useState('ALL')
   const [previewAsset, setPreviewAsset] = useState<ProjectImageItem | null>(null)
-  const [currentPage] = useState(1)
+  const [currentPage, setCurrentPage] = useState(1)
   const [pageSize] = useState(48)
-  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
-  const [isAllMatchingSelected, setIsAllMatchingSelected] = useState(false)
   const [eligibilitySummary, setEligibilitySummary] = useState<ProjectAssetEligibilitySummary | null>(null)
+  const [filteredEligibilitySummary, setFilteredEligibilitySummary] = useState<ProjectAssetEligibilitySummary | null>(null)
   const [assignmentOverview, setAssignmentOverview] = useState<AssignmentOverviewResponse | null>(null)
   const [batchFormError, setBatchFormError] = useState<string | null>(null)
 
   // Dynamic Batch Creation Modal State
   const [showBatchModal, setShowBatchModal] = useState(false)
+  const [batchUsesFilters, setBatchUsesFilters] = useState(false)
   const [batchTitlePrefix] = useState('Batch')
   const [imagesPerBatch, setImagesPerBatch] = useState(50)
   const [maxImagesToBatch, setMaxImagesToBatch] = useState<number>(50)
@@ -200,8 +204,8 @@ export function ProjectDetailPage() {
   const [storageDestinationMode, setStorageDestinationMode] = useState<'local' | 'nas'>('nas')
   const [selectedNasPath, setSelectedNasPath] = useState<string>('')
   const [nasSourceFolder, setNasSourceFolder] = useState<string>('')
-  const [nasVideoFps, setNasVideoFps] = useState<string>('1')
-  const [nasMaxFramesPerVideo, setNasMaxFramesPerVideo] = useState<string>('120')
+  const [nasMediaType, setNasMediaType] = useState<'images' | 'videos'>('images')
+  const [nasVideoFps, setNasVideoFps] = useState(String(DEFAULT_NAS_VIDEO_FPS))
   const [nasAdaptiveEnabled, setNasAdaptiveEnabled] = useState<boolean>(false)
   const [nasCompareSize, setNasCompareSize] = useState<string>('160x90')
   const [nasPixelThreshold, setNasPixelThreshold] = useState<string>('20')
@@ -257,12 +261,22 @@ export function ProjectDetailPage() {
   const [showDeleteModal, setShowDeleteModal] = useState(false)
 
   const token = localStorage.getItem('nas_token') || ''
+  const poolFilters = {
+    status: statusFilter === 'ALL' ? undefined : statusFilter,
+    source_type: sourceFilter === 'ALL' ? undefined : sourceFilter,
+    search: assetSearch.trim() || undefined,
+  }
+  const hasPoolFilters = Boolean(poolFilters.status || poolFilters.source_type || poolFilters.search)
 
-  const loadProjectData = async () => {
+  const loadProjectData = async (background = false) => {
     if (!projectId) return
-    setError(null)
+    if (!background) setError(null)
     try {
-      const [projData, statsData, jobsData, assignmentsData, reviewsData, usersData, eligData, versData, overviewData] =
+      const eligibility = getProjectAssetEligibility(projectId).catch(() => null)
+      const filteredEligibility = hasPoolFilters
+        ? getProjectAssetEligibility(projectId, poolFilters).catch(() => null)
+        : eligibility
+      const [projData, statsData, jobsData, assignmentsData, reviewsData, usersData, eligData, filteredEligData, versData, overviewData] =
         await Promise.all([
           getProject(projectId),
           getProjectStatistics(projectId).catch(() => null),
@@ -270,11 +284,8 @@ export function ProjectDetailPage() {
           listProjectAssignments(projectId).catch(() => []),
           listProjectReviews(projectId).catch(() => []),
           listUsers().catch(() => []),
-          getProjectAssetEligibility(projectId, {
-            status: statusFilter === 'ALL' ? undefined : statusFilter,
-            source_type: sourceFilter === 'ALL' ? undefined : sourceFilter,
-            search: assetSearch.trim() || undefined,
-          }).catch(() => null),
+          eligibility,
+          filteredEligibility,
           listProjectVersions(projectId).catch(() => []),
           getProjectAssignmentOverview(projectId).catch(() => null),
         ])
@@ -286,10 +297,11 @@ export function ProjectDetailPage() {
       setReviews(reviewsData)
       setUsers(usersData)
       setEligibilitySummary(eligData)
+      setFilteredEligibilitySummary(filteredEligData)
       setVersions(versData)
       setAssignmentOverview(overviewData)
 
-      if (projData) {
+      if (projData && !background) {
         setSettingsName(projData.name || '')
         setSettingsDesc(projData.description || '')
         setSettingsNasPath(projData.nas_path || '')
@@ -310,25 +322,63 @@ export function ProjectDetailPage() {
 
       // Load images with current pagination and filters
       const imgRes = await getProjectImages(projectId, {
+        pool_only: true,
         page: currentPage,
         page_size: pageSize,
-        status: statusFilter === 'ALL' ? undefined : statusFilter,
-        source_type: sourceFilter === 'ALL' ? undefined : sourceFilter,
-        search: assetSearch.trim() || undefined,
+        ...poolFilters,
       }).catch(() => ({ items: [], total: 0, page: 1, page_size: pageSize, total_pages: 1 }))
 
       setImages(imgRes.items || [])
       setImageTotal(imgRes.total || 0)
     } catch (err: any) {
-      setError(err?.message || 'Failed to load project details')
+      if (!background) setError(err?.message || 'Failed to load project details')
     } finally {
-      setLoading(false)
+      if (!background) setLoading(false)
     }
   }
 
   useEffect(() => {
     loadProjectData()
   }, [projectId, statusFilter, sourceFilter, currentPage, pageSize, assetSearch])
+
+  useEffect(() => {
+    if (!projectId || !jobs.some((job) =>
+      job.preparation_status === 'QUEUED'
+      || /scheduled|discovering|running/i.test(job.status)
+      || (/completed/i.test(job.status) && job.total_accepted > 0 && !job.preparation_status)
+    )) return
+
+    let cancelled = false
+    let timer: number
+    const refresh = async () => {
+      try {
+        const nextJobs = await listProjectJobs(projectId)
+        if (cancelled) return
+        const preparationChanged = nextJobs.some((job) =>
+          job.preparation_status !== jobs.find((current) => current.id === job.id)?.preparation_status
+        )
+        setJobs(nextJobs)
+        if (preparationChanged) void loadProjectData(true)
+      } catch {
+        if (!cancelled) timer = window.setTimeout(refresh, 5000)
+      }
+    }
+    timer = window.setTimeout(refresh, 5000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [projectId, jobs, statusFilter, sourceFilter, currentPage, pageSize, assetSearch])
+
+  const retryPreparation = async (jobId: string) => {
+    try {
+      await sendJobToAnnotation(jobId)
+      await loadProjectData()
+      toast.success('Annotation preparation queued')
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Could not retry annotation preparation')
+    }
+  }
 
   // Job Controls
   const handleJobAction = async (jobId: string, action: 'start' | 'pause' | 'resume' | 'cancel') => {
@@ -375,20 +425,23 @@ export function ProjectDetailPage() {
         nas_path: storageDestinationMode === 'nas' ? selectedNasPath || project?.nas_path : undefined,
         ai_config: baseAiConfig ?? project?.ai_config,
         ...(jobAdvancedConfig || {}),
-        ...(!useAutoSources && jobSources.includes('nas_share') && nasSourceFolder
+        ...(!useAutoSources && jobSources.includes('nas_share')
           ? {
               nas_share: {
                 source_folder: nasSourceFolder,
-                video_fps: Math.max(0.05, parseFloat(nasVideoFps) || 1),
-                max_frames_per_video: Math.max(1, parseInt(nasMaxFramesPerVideo, 10) || 120),
-                adaptive_selection: nasAdaptiveEnabled,
-                compare_size: nasCompareSize.trim() || '160x90',
-                pixel_diff_threshold: Math.max(1, Math.min(255, parseInt(nasPixelThreshold, 10) || 20)),
-                scene_change_threshold: Math.max(0, Math.min(1, parseFloat(nasSceneThreshold) || 0.015)),
-                max_interval_s:
-                  nasMaxIntervalSec.trim() !== '' && parseFloat(nasMaxIntervalSec) > 0
-                    ? parseFloat(nasMaxIntervalSec)
-                    : null,
+                media_type: nasMediaType,
+                ...(nasMediaType === 'videos' ? {
+                  video_fps: Math.max(0.05, parseFloat(nasVideoFps) || DEFAULT_NAS_VIDEO_FPS),
+                  max_frames_per_video: null,
+                  adaptive_selection: nasAdaptiveEnabled,
+                  compare_size: nasCompareSize.trim() || '160x90',
+                  pixel_diff_threshold: Math.max(1, Math.min(255, parseInt(nasPixelThreshold, 10) || 20)),
+                  scene_change_threshold: Math.max(0, Math.min(1, parseFloat(nasSceneThreshold) || 0.015)),
+                  max_interval_s:
+                    nasMaxIntervalSec.trim() !== '' && parseFloat(nasMaxIntervalSec) > 0
+                      ? parseFloat(nasMaxIntervalSec)
+                      : null,
+                } : {}),
               },
             }
           : {}),
@@ -400,6 +453,9 @@ export function ProjectDetailPage() {
 
       const parsedTarget = jobTarget ? parseInt(jobTarget, 10) : undefined
       const queryPayload = jobQuery.trim() || undefined
+      const nasRunName = !useAutoSources && jobSources.includes('nas_share')
+        ? `NAS ${nasMediaType} · ${nasSourceFolder.split('/').filter(Boolean).pop() || 'NAS root'}`
+        : undefined
 
       // If user specified a target for this run and either syncProjectGoal is checked or project is at legacy default 1000
       if (parsedTarget && !isNaN(parsedTarget) && parsedTarget > 0) {
@@ -413,7 +469,7 @@ export function ProjectDetailPage() {
       }
 
       await createProjectJob(projectId, {
-        name: queryPayload ? `${project?.name} - ${queryPayload.slice(0, 24)}` : `${project?.name} Collection Run`,
+        name: nasRunName || (queryPayload ? `${project?.name} - ${queryPayload.slice(0, 24)}` : `${project?.name} Collection Run`),
         query: queryPayload,
         sources: useAutoSources ? undefined : jobSources,
         target_count: parsedTarget && !isNaN(parsedTarget) ? parsedTarget : (project?.target_count || 100),
@@ -437,36 +493,30 @@ export function ProjectDetailPage() {
   }
 
   // Dynamic Batch Sizing Calculation
-  const totalEligibleCount = eligibilitySummary?.eligible_assets || 0
-  const selectedCount = isAllMatchingSelected ? totalEligibleCount : selectedAssetIds.length
+  const poolTotal = eligibilitySummary?.pool_assets
+  const poolAssignedCount = eligibilitySummary?.assigned_pool_assets
+  const poolEligibleCount = eligibilitySummary?.eligible_assets || 0
+  const poolUnavailableCount = poolTotal === undefined || poolAssignedCount === undefined
+    ? undefined
+    : poolTotal - poolAssignedCount - poolEligibleCount
+  const filteredEligibleCount = hasPoolFilters ? filteredEligibilitySummary?.eligible_assets || 0 : poolEligibleCount
+  const totalEligibleCount = batchUsesFilters ? filteredEligibleCount : poolEligibleCount
+  const openPoolBatch = (useFilters = false) => {
+    const available = useFilters ? filteredEligibleCount : poolEligibleCount
+    setBatchUsesFilters(useFilters)
+    setMaxImagesToBatch(Math.min(imagesPerBatch, available))
+    if (imagesPerBatch > available) setImagesPerBatch(available)
+    setBatchFormError(null)
+    setShowBatchModal(true)
+  }
 
-  const effectiveBatchTotal = Math.max(0, Math.min(selectedCount, maxImagesToBatch || selectedCount))
+  const effectiveBatchTotal = Math.max(0, Math.min(totalEligibleCount, maxImagesToBatch))
 
-  const calculatedBatches = useMemo(() => {
-    const count = effectiveBatchTotal
-    const size = Math.max(1, imagesPerBatch)
-    if (count <= 0) return []
-    const numBatches = Math.ceil(count / size)
-    const list: Array<{ index: number; name: string; count: number }> = []
-    let remaining = count
-    for (let i = 1; i <= numBatches; i++) {
-      const take = Math.min(size, remaining)
-      list.push({
-        index: i,
-        name: `${batchTitlePrefix} ${i}`,
-        count: take,
-      })
-      remaining -= take
-    }
-    return list
-  }, [effectiveBatchTotal, imagesPerBatch, batchTitlePrefix])
-
-  // Handle Dynamic Batch Creation
   const handleCreateDynamicBatches = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!projectId) return
     setBatchFormError(null)
-    if (selectedCount <= 0) {
+    if (totalEligibleCount <= 0) {
       setBatchFormError('No unassigned images are available in this project.')
       return
     }
@@ -478,8 +528,8 @@ export function ProjectDetailPage() {
       setBatchFormError('Total number of images must be a positive number.')
       return
     }
-    if (maxImagesToBatch > selectedCount) {
-      setBatchFormError(`Requested total (${maxImagesToBatch}) exceeds available unassigned images (${selectedCount}).`)
+    if (maxImagesToBatch > totalEligibleCount) {
+      setBatchFormError(`Requested total (${maxImagesToBatch}) exceeds available unassigned images (${totalEligibleCount}).`)
       return
     }
     if (!imagesPerBatch || imagesPerBatch <= 0) {
@@ -498,19 +548,16 @@ export function ProjectDetailPage() {
         max_images: maxImagesToBatch,
         batch_title_prefix: batchTitlePrefix.trim() || 'Batch',
         annotator_user_id: selectedUser,
-        select_all_matching: isAllMatchingSelected,
-        asset_ids: isAllMatchingSelected ? undefined : selectedAssetIds,
-        status: statusFilter === 'ALL' ? undefined : statusFilter,
-        source_type: sourceFilter === 'ALL' ? undefined : sourceFilter,
-        search: assetSearch.trim() || undefined,
+        select_all_matching: true,
+        status_filter: batchUsesFilters ? poolFilters.status : undefined,
+        source_type: batchUsesFilters ? poolFilters.source_type : undefined,
+        search: batchUsesFilters ? poolFilters.search : undefined,
       })
 
       toast.success(
         `Assigned ${resp.total_images_batched} images across ${resp.total_batches_created} batch(es)!`
       )
       setShowBatchModal(false)
-      setSelectedAssetIds([])
-      setIsAllMatchingSelected(false)
       setBatchFormError(null)
       loadProjectData()
     } catch (err: any) {
@@ -682,15 +729,15 @@ export function ProjectDetailPage() {
         }
       />
 
-      <div className="p-6 space-y-6 max-w-7xl mx-auto">
+      <div className="page-gutter w-full space-y-6 @container/project">
         {/* Project Header Banner with Single Task Contract */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 p-5 rounded-xl border bg-card/60 backdrop-blur-xs shadow-xs">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-4 p-3 sm:p-5 rounded-xl border bg-card/60 backdrop-blur-xs shadow-xs">
+          <div className="min-w-0 flex-[1_1_28rem] space-y-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="font-mono text-xs px-2 py-0.5 rounded-md bg-muted font-bold text-muted-foreground">
                 {project.project_code}
               </span>
-              <h1 className="text-xl font-bold text-foreground tracking-tight">{project.name}</h1>
+              <h1 className="min-w-0 max-w-full wrap-anywhere text-xl font-bold text-foreground tracking-tight">{project.name}</h1>
               <Badge variant="outline" className="text-xs uppercase font-semibold">
                 {project.status}
               </Badge>
@@ -703,7 +750,7 @@ export function ProjectDetailPage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="default"
@@ -718,19 +765,11 @@ export function ProjectDetailPage() {
             <Button
               size="sm"
               variant="outline"
-              onClick={() => {
-                if (selectedAssetIds.length === 0 && !isAllMatchingSelected) {
-                  setIsAllMatchingSelected(true)
-                  setMaxImagesToBatch(Math.min(imagesPerBatch, totalEligibleCount))
-                } else {
-                  setMaxImagesToBatch(selectedCount)
-                }
-                setShowBatchModal(true)
-              }}
-              disabled={totalEligibleCount === 0}
+              onClick={() => openPoolBatch()}
+              disabled={poolEligibleCount === 0}
               className="gap-1.5 text-xs"
             >
-              <PlusIcon className="size-3.5" /> Assign Batch ({totalEligibleCount})
+              <PlusIcon className="size-3.5" /> Assign Batch ({poolEligibleCount})
             </Button>
             <Button
               size="sm"
@@ -748,7 +787,7 @@ export function ProjectDetailPage() {
 
         {/* 9 Integrated Project-Centric Workspace Tabs */}
         <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-          <TabsList className="mb-5 grid grid-cols-3 sm:grid-cols-5 md:grid-cols-9 h-auto p-1 bg-muted/60">
+          <TabsList className="mb-5 grid w-full grid-cols-2 min-[360px]:grid-cols-3 @[40rem]/project:grid-cols-5 @[60rem]/project:grid-cols-9 p-1 bg-muted/60">
             <TabsTrigger value="overview" className="flex items-center gap-1.5 py-2 text-xs">
               <LayersIcon className="size-3.5" /> Overview
             </TabsTrigger>
@@ -765,13 +804,13 @@ export function ProjectDetailPage() {
               <UserCheckIcon className="size-3.5" /> Review ({reviews.length})
             </TabsTrigger>
             <TabsTrigger value="dataset" className="flex items-center gap-1.5 py-2 text-xs">
-              <ImageIcon className="size-3.5" /> Dataset ({imageTotal})
+              <ImageIcon className="size-3.5" /> Dataset Pool{poolTotal === undefined ? '' : ` (${poolTotal})`}
+            </TabsTrigger>
+            <TabsTrigger value="manual_assignment" className="flex items-center gap-1.5 py-2 text-xs">
+              <ClipboardCheckIcon className="size-3.5" /> Manual Assignment
             </TabsTrigger>
             <TabsTrigger value="versions" className="flex items-center gap-1.5 py-2 text-xs">
               <DatabaseIcon className="size-3.5" /> Versions ({versions.length})
-            </TabsTrigger>
-            <TabsTrigger value="export" className="flex items-center gap-1.5 py-2 text-xs">
-              <FileTextIcon className="size-3.5" /> Export
             </TabsTrigger>
             <TabsTrigger value="settings" className="flex items-center gap-1.5 py-2 text-xs">
               <SettingsIcon className="size-3.5" /> Settings
@@ -780,7 +819,7 @@ export function ProjectDetailPage() {
 
           {/* TAB 1: OVERVIEW */}
           <TabsContent value="overview" className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="summary-grid gap-3 sm:gap-4">
               <Card className="p-4 space-y-1">
                 <span className="text-xs text-muted-foreground font-medium">Collection Runs</span>
                 <p className="text-2xl font-bold">{jobs.length}</p>
@@ -821,7 +860,7 @@ export function ProjectDetailPage() {
             {/* Project & Annotator Image Distribution */}
             {assignmentOverview && assignmentOverview.projects.length > 0 && (
               <Card className="p-5 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="font-semibold text-sm text-foreground">Image Distribution & Annotator Progress</h3>
                     <p className="text-xs text-muted-foreground">
@@ -831,33 +870,25 @@ export function ProjectDetailPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => {
-                      if (selectedAssetIds.length === 0 && !isAllMatchingSelected) {
-                        setIsAllMatchingSelected(true)
-                        setMaxImagesToBatch(Math.min(imagesPerBatch, totalEligibleCount))
-                      } else {
-                        setMaxImagesToBatch(selectedCount)
-                      }
-                      setBatchFormError(null)
-                      setShowBatchModal(true)
-                    }}
-                    disabled={totalEligibleCount === 0}
+                    onClick={() => openPoolBatch()}
+                    disabled={poolEligibleCount === 0}
                     className="gap-1.5 text-xs"
                   >
-                    <PlusIcon className="size-3.5" /> Assign Batch ({totalEligibleCount} available)
+                    <PlusIcon className="size-3.5" /> Assign Batch ({poolEligibleCount} available)
                   </Button>
                 </div>
 
                 {(() => {
                   const p = assignmentOverview.projects[0]
                   return (
-                    <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2 text-center text-xs">
-                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Total</div><div className="font-bold">{p.total_images}</div></div>
-                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Assigned</div><div className="font-bold">{p.assigned_images}</div></div>
-                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Unassigned</div><div className="font-bold text-primary-text">{p.unassigned_images}</div></div>
+                    <div className="grid grid-cols-2 gap-2 text-center text-xs @[34rem]/project:grid-cols-5 @[74rem]/project:grid-cols-10">
+                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Pool Images</div><div className="font-bold">{poolTotal ?? '—'}</div></div>
+                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Assigned</div><div className="font-bold">{poolAssignedCount ?? '—'}</div></div>
+                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Available</div><div className="font-bold text-primary-text">{eligibilitySummary?.eligible_assets ?? '—'}</div></div>
+                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Unavailable</div><div className="font-bold">{poolUnavailableCount ?? '—'}</div></div>
                       <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Annotators</div><div className="font-bold">{p.annotators_count}</div></div>
                       <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Batches</div><div className="font-bold">{p.batches_count}</div></div>
-                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Completed</div><div className="font-bold">{p.completed_images}</div></div>
+                      <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Batch Completed</div><div className="font-bold">{p.completed_images}</div></div>
                       <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Awaiting Review</div><div className="font-bold text-amber-600">{p.pending_review_images}</div></div>
                       <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Accepted</div><div className="font-bold text-emerald-600">{p.accepted_images}</div></div>
                       <div className="rounded border p-2"><div className="text-[10px] text-muted-foreground">Rejected</div><div className="font-bold text-destructive">{p.rejected_images}</div></div>
@@ -866,14 +897,14 @@ export function ProjectDetailPage() {
                 })()}
 
                 {assignmentOverview.annotators.length > 0 && (
-                  <div className="overflow-x-auto border rounded-md">
-                    <table className="w-full text-xs">
+                  <TableScroll className="border rounded-md">
+        <table className="w-full text-xs">
                       <thead className="bg-muted/50 text-muted-foreground">
                         <tr>
                           <th className="p-2 text-left">Annotator</th>
-                          <th className="p-2 text-right">Assigned</th>
-                          <th className="p-2 text-right">Batches</th>
-                          <th className="p-2 text-left">Batch Counts</th>
+                          <th className="p-2 text-right">Assigned Images</th>
+                          <th className="p-2 text-right">Assignments</th>
+                          <th className="p-2 text-left">Images by Assignment</th>
                           <th className="p-2 text-right">Completed</th>
                           <th className="p-2 text-right">Awaiting Review</th>
                           <th className="p-2 text-right">Accepted</th>
@@ -887,8 +918,15 @@ export function ProjectDetailPage() {
                             <td className="p-2 font-medium">{ann.annotator_username}</td>
                             <td className="p-2 text-right font-mono">{ann.total_assigned}</td>
                             <td className="p-2 text-right font-mono">{ann.batches_count}</td>
-                            <td className="p-2 font-mono text-[11px] text-muted-foreground">
-                              {ann.batches.map((b) => `#${b.assignment_id}:${b.image_count}`).join(', ')}
+                            <td className="p-2 text-[11px] text-muted-foreground">
+                              <ul className="flex flex-wrap gap-x-3 gap-y-1">
+                                {ann.batches.map((batch) => (
+                                  <li key={batch.assignment_id} className="whitespace-nowrap">
+                                    <strong className="font-bold text-foreground">#{batch.assignment_id}</strong>{' '}
+                                    ({batch.image_count} {batch.image_count === 1 ? 'image' : 'images'})
+                                  </li>
+                                ))}
+                              </ul>
                             </td>
                             <td className="p-2 text-right font-mono">{ann.completed}</td>
                             <td className="p-2 text-right font-mono text-amber-600">{ann.pending_review}</td>
@@ -899,14 +937,14 @@ export function ProjectDetailPage() {
                         ))}
                       </tbody>
                     </table>
-                  </div>
+                  </TableScroll>
                 )}
               </Card>
             )}
 
             {/* Task-Based Output Contract Card */}
             <Card className="p-5 border-line-primary bg-primary-lightest/40 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <SparklesIcon className="size-4 text-primary-text" />
                   <h3 className="font-semibold text-sm text-foreground">Task-Based Output Contract (Single Source of Truth)</h3>
@@ -914,7 +952,7 @@ export function ProjectDetailPage() {
                 <Badge variant="outline" className="font-mono text-xs">Strict Mode Active</Badge>
               </div>
               <p className="text-xs text-muted-foreground">
-                All data sourcing runs, SAM 3.1 AI inference, and export formats in this project automatically inherit this contract:
+                Data sourcing runs and SAM 3.1 inference follow this project's output contract.
               </p>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-1">
                 <div className="p-3 bg-background rounded-lg border space-y-1">
@@ -939,13 +977,13 @@ export function ProjectDetailPage() {
                   <HardDriveIcon className="size-4 text-primary" /> Project Storage Destination
                 </h3>
                 <div className="space-y-2 text-xs">
-                  <div className="flex justify-between py-1 border-b">
+                  <div className="flex justify-between gap-3 py-1 border-b">
                     <span className="text-muted-foreground">Storage Type:</span>
                     <span className="font-semibold uppercase">{project.storage_destination || 'NAS'}</span>
                   </div>
-                  <div className="flex justify-between py-1 border-b">
+                  <div className="flex justify-between gap-3 py-1 border-b">
                     <span className="text-muted-foreground">Ingestion Folder:</span>
-                    <span className="font-mono font-semibold text-foreground">{project.nas_path || '/ai_data_collection/test'}</span>
+                    <span className="min-w-0 wrap-anywhere text-right font-mono font-semibold text-foreground">{project.nas_path || '/ai_data_collection/test'}</span>
                   </div>
                   <div className="flex justify-between py-1">
                     <span className="text-muted-foreground">Status:</span>
@@ -1019,7 +1057,7 @@ export function ProjectDetailPage() {
               {CONNECTOR_GROUPS.map((grp) => (
                 <div key={grp.category} className="space-y-2">
                   <h4 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">{grp.category}</h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
                     {grp.items.map((item) => {
                       const isNas = item.id === 'nas_share'
                       const isNasSelected = isNas && !useAutoSources && jobSources.includes('nas_share')
@@ -1041,7 +1079,7 @@ export function ProjectDetailPage() {
                             isNas ? 'cursor-pointer transition-colors hover:border-primary' : ''
                           } ${isNasSelected ? 'border-primary ring-1 ring-primary bg-primary-lightest/30' : ''}`}
                         >
-                          <div className="flex items-center justify-between">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
                             <span className="font-semibold text-xs text-foreground">{item.name}</span>
                             <span className="size-2 rounded-full bg-green" title="Online" />
                           </div>
@@ -1058,9 +1096,9 @@ export function ProjectDetailPage() {
               <Card className="p-5 space-y-3 border-primary/50">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h4 className="text-sm font-semibold">NAS Source Directory (Images & Videos)</h4>
+                    <h4 className="text-sm font-semibold">NAS Source Directory</h4>
                     <p className="text-xs text-muted-foreground">
-                      Browse and select the NAS folder containing unannotated images or videos.
+                      Choose a folder and the media to import into this project.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1088,127 +1126,121 @@ export function ProjectDetailPage() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-muted-foreground">Current Path:</span>
-                  <code className="rounded bg-muted px-2 py-0.5 font-mono">
-                    /{nasBrowserPath || '(NAS Root)'}
-                  </code>
-                  {nasSourceFolder && (
-                    <Badge variant="secondary" className="font-mono text-[11px]">
-                      Selected: /{nasSourceFolder}
-                    </Badge>
-                  )}
-                </div>
+                <Tabs value={nasMediaType} onValueChange={(value) => setNasMediaType(value as 'images' | 'videos')}>
+                  <TabsList aria-label="NAS media type">
+                    <TabsTrigger value="images">Images</TabsTrigger>
+                    <TabsTrigger value="videos">Videos</TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="images" className="text-xs text-muted-foreground">
+                    Searches this folder and its subfolders for images and matching labels. Only images without a matching label go through auto-annotation.
+                  </TabsContent>
 
-                {nasBrowserFolders.length > 0 && (
-                  <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                    <strong>Subfolders present ({nasBrowserFolders.length}):</strong> Launching from{' '}
-                    <code className="font-mono">/{nasBrowserPath || '(NAS Root)'}</code> will recursively scan{' '}
-                    <strong>all</strong> subfolders ({nasBrowserFolders.slice(0, 4).join(', ')}
-                    {nasBrowserFolders.length > 4 ? ', ...' : ''}). Click a specific subfolder below if you only want to
-                    process that folder.
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-muted-foreground">Current Path:</span>
+                    <code className="min-w-0 max-w-full rounded bg-muted px-2 py-0.5 font-mono wrap-anywhere">
+                      /{nasBrowserPath || '(NAS Root)'}
+                    </code>
+                    {nasSourceFolder && (
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        Selected: /{nasSourceFolder}
+                      </Badge>
+                    )}
                   </div>
-                )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-md border border-border/60 bg-muted/20 p-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-foreground">
-                      Video Frame Extraction Rate (FPS)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="0.05"
-                      max="60"
-                      value={nasVideoFps}
-                      onChange={(e) => setNasVideoFps(e.target.value)}
-                      className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
-                      placeholder="1"
-                    />
-                    <p className="text-[11px] text-muted-foreground">
-                      1 = 1 frame/sec, 0.5 = 1 frame every 2s, 2 = 2 frames/sec
-                    </p>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-foreground">
-                      Max Frames per Video
-                    </label>
-                    <input
-                      type="number"
-                      step="1"
-                      min="1"
-                      max="5000"
-                      value={nasMaxFramesPerVideo}
-                      onChange={(e) => setNasMaxFramesPerVideo(e.target.value)}
-                      className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
-                      placeholder="120"
-                    />
-                    <p className="text-[11px] text-muted-foreground">
-                      Maximum frames extracted from each video file
-                    </p>
-                  </div>
-                </div>
-
-                <div className="rounded-md border border-border/60 bg-muted/10 p-3 space-y-2.5">
-                  <label className="flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={nasAdaptiveEnabled}
-                      onChange={(e) => setNasAdaptiveEnabled(e.target.checked)}
-                      className="rounded border-input"
-                    />
-                    Adaptive Frame Selection (skip unchanged video frames before SAM 3.1)
-                  </label>
-                  {nasAdaptiveEnabled && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-medium text-muted-foreground">Compare Size</label>
-                        <input
-                          type="text"
-                          value={nasCompareSize}
-                          onChange={(e) => setNasCompareSize(e.target.value)}
-                          className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
-                          placeholder="160x90"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-medium text-muted-foreground">Pixel Diff (1-255)</label>
-                        <input
-                          type="number"
-                          min="1"
-                          max="255"
-                          value={nasPixelThreshold}
-                          onChange={(e) => setNasPixelThreshold(e.target.value)}
-                          className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-medium text-muted-foreground">Scene Change (0-1)</label>
-                        <input
-                          type="number"
-                          step="0.005"
-                          min="0"
-                          max="1"
-                          value={nasSceneThreshold}
-                          onChange={(e) => setNasSceneThreshold(e.target.value)}
-                          className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-medium text-muted-foreground">Max Interval (s)</label>
-                        <input
-                          type="number"
-                          step="1"
-                          min="0"
-                          value={nasMaxIntervalSec}
-                          onChange={(e) => setNasMaxIntervalSec(e.target.value)}
-                          className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
-                          placeholder="Strict (none)"
-                        />
-                      </div>
+                  {nasBrowserFolders.length > 0 && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      <strong>Subfolders present ({nasBrowserFolders.length}):</strong> Launching from{' '}
+                      <code className="font-mono">/{nasBrowserPath || '(NAS Root)'}</code> will recursively scan{' '}
+                      <strong>all</strong> subfolders ({nasBrowserFolders.slice(0, 4).join(', ')}
+                      {nasBrowserFolders.length > 4 ? ', ...' : ''}). Click a specific subfolder below if you only want to
+                      process that folder.
                     </div>
                   )}
-                </div>
+                  <TabsContent value="videos" className="space-y-3">
+                    <div className="rounded-md border border-border/60 bg-muted/20 p-3">
+                      <div className="space-y-1">
+                        <label htmlFor="nas-video-fps" className="text-xs font-medium text-foreground">
+                          Video Frame Extraction Rate (FPS)
+                        </label>
+                        <input
+                          id="nas-video-fps"
+                          type="number"
+                          step="0.1"
+                          min="0.05"
+                          max="60"
+                          value={nasVideoFps}
+                          onChange={(e) => setNasVideoFps(e.target.value)}
+                          className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
+                          placeholder={String(DEFAULT_NAS_VIDEO_FPS)}
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          1 = 1 frame/sec, 0.5 = 1 frame every 2s, 2 = 2 frames/sec
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-md border border-border/60 bg-muted/10 p-3 space-y-2.5">
+                      <label className="flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={nasAdaptiveEnabled}
+                          onChange={(e) => setNasAdaptiveEnabled(e.target.checked)}
+                          className="rounded border-input"
+                        />
+                        Adaptive Frame Selection (skip unchanged video frames before SAM 3.1)
+                      </label>
+                      {nasAdaptiveEnabled && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-muted-foreground">Compare Size</label>
+                            <input
+                              type="text"
+                              value={nasCompareSize}
+                              onChange={(e) => setNasCompareSize(e.target.value)}
+                              className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
+                              placeholder="160x90"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-muted-foreground">Pixel Diff (1-255)</label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="255"
+                              value={nasPixelThreshold}
+                              onChange={(e) => setNasPixelThreshold(e.target.value)}
+                              className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-muted-foreground">Scene Change (0-1)</label>
+                            <input
+                              type="number"
+                              step="0.005"
+                              min="0"
+                              max="1"
+                              value={nasSceneThreshold}
+                              onChange={(e) => setNasSceneThreshold(e.target.value)}
+                              className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-muted-foreground">Max Interval (s)</label>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              value={nasMaxIntervalSec}
+                              onChange={(e) => setNasMaxIntervalSec(e.target.value)}
+                              className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
+                              placeholder="Strict (none)"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </TabsContent>
+                </Tabs>
 
                 {nasBrowserLoading ? (
                   <p className="text-xs text-muted-foreground py-3">Loading NAS folders...</p>
@@ -1217,7 +1249,7 @@ export function ProjectDetailPage() {
                     No subfolders here. Click "Use This Folder & Launch" to scan files in /{nasBrowserPath || '(NAS Root)'}.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-56 overflow-y-auto pt-1">
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,9rem),1fr))] gap-2 max-h-[min(40dvh,14rem)] overflow-y-auto pt-1">
                     {nasBrowserFolders.map((folder) => {
                       const fullPath = nasBrowserPath ? `${nasBrowserPath}/${folder}` : folder
                       const selected = nasSourceFolder === fullPath
@@ -1244,7 +1276,7 @@ export function ProjectDetailPage() {
 
           {/* TAB 3: COLLECTION RUNS */}
           <TabsContent value="runs" className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold">Project Collection Runs</h3>
                 <p className="text-xs text-muted-foreground">
@@ -1308,8 +1340,14 @@ export function ProjectDetailPage() {
                             }
                             className="text-[10px]"
                           >
-                            {j.status}
+                            {j.status.replace('JobStatus.', '')}
                           </Badge>
+                          {j.preparation_status && (
+                            <Badge variant="outline" className="ml-1 text-[10px]">
+                              {j.preparation_status === 'READY' ? 'In dataset pool'
+                                : j.preparation_status === 'ERROR' ? 'Preparation failed' : 'Preparing dataset'}
+                            </Badge>
+                          )}
                         </TableCell>
                         <TableCell>{j.total_discovered}</TableCell>
                         <TableCell>{j.total_downloaded}</TableCell>
@@ -1336,6 +1374,11 @@ export function ProjectDetailPage() {
                               <PlayIcon className="size-3" />
                             </Button>
                           )}
+                          {j.preparation_status === 'ERROR' && (
+                            <Button size="sm" variant="outline" className="h-7 text-[11px]" onClick={() => retryPreparation(j.id)}>
+                              Retry Preparation
+                            </Button>
+                          )}
                           <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
                             <Link to={`/jobs/${j.id}/assets`}>Assets</Link>
                           </Button>
@@ -1350,7 +1393,7 @@ export function ProjectDetailPage() {
 
           {/* TAB 4: AI PROCESSING CONFIG */}
           <TabsContent value="ai_processing" className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold">AI Inference & Filtering Pipeline Settings</h3>
                 <p className="text-xs text-muted-foreground">
@@ -1497,7 +1540,7 @@ export function ProjectDetailPage() {
 
           {/* TAB 5: ANNOTATION REVIEW */}
           <TabsContent value="annotation_review" className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold">Assignments & Batch Review</h3>
                 <p className="text-xs text-muted-foreground">
@@ -1506,51 +1549,41 @@ export function ProjectDetailPage() {
               </div>
               <Button
                 size="sm"
-                onClick={() => {
-                  if (selectedAssetIds.length === 0 && !isAllMatchingSelected) {
-                    setIsAllMatchingSelected(true)
-                    setMaxImagesToBatch(Math.min(imagesPerBatch, totalEligibleCount))
-                  } else {
-                    setMaxImagesToBatch(selectedCount)
-                  }
-                  setBatchFormError(null)
-                  setShowBatchModal(true)
-                }}
-                disabled={totalEligibleCount === 0}
+                onClick={() => openPoolBatch()}
+                disabled={poolEligibleCount === 0}
                 className="gap-1.5 text-xs"
               >
-                <PlusIcon className="size-3.5" /> Assign Batch ({totalEligibleCount})
+                <PlusIcon className="size-3.5" /> Assign Batch ({poolEligibleCount})
               </Button>
             </div>
 
             {(() => {
               const ovProj = assignmentOverview?.projects?.[0]
-              const totalImgs = ovProj?.total_images ?? (stats?.total_curated || totalEligibleCount)
-              const availImgs = ovProj?.unassigned_images ?? totalEligibleCount
-              const assignedImgs = ovProj?.assigned_images ?? assignments.reduce((acc, a) => acc + (a.status !== 'CANCELLED' ? a.allocated_count : 0), 0)
-              const completedImgs = ovProj?.completed_images ?? assignments.reduce((acc, a) => acc + a.completed_count, 0)
-              const compPct = totalImgs > 0 ? Math.min(100, Math.round((completedImgs / totalImgs) * 100)) : 0
+              const activeAssignments = assignments.filter((a) => a.status !== 'CANCELLED')
+              const allocatedImgs = ovProj?.assigned_images ?? activeAssignments.reduce((acc, a) => acc + a.allocated_count, 0)
+              const completedImgs = ovProj?.completed_images ?? activeAssignments.reduce((acc, a) => acc + a.completed_count, 0)
+              const compPct = allocatedImgs > 0 ? Math.min(100, Math.round((completedImgs / allocatedImgs) * 100)) : 0
               return (
                 <Card className="p-4">
                   <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
                     <div>
-                      <span className="text-muted-foreground">Total Images:</span>{' '}
-                      <span className="font-bold text-foreground">{totalImgs}</span>
+                      <span className="text-muted-foreground">Pool Images:</span>{' '}
+                      <span className="font-bold text-foreground">{poolTotal ?? '—'}</span>
                     </div>
                     <div>
                       <span className="text-muted-foreground">Available:</span>{' '}
-                      <span className="font-bold text-primary-text">{availImgs}</span>
+                      <span className="font-bold text-primary-text">{eligibilitySummary?.eligible_assets ?? '—'}</span>
                     </div>
                     <div>
                       <span className="text-muted-foreground">Assigned:</span>{' '}
-                      <span className="font-bold text-amber-600">{assignedImgs}</span>
+                      <span className="font-bold text-amber-600">{poolAssignedCount ?? '—'}</span>
                     </div>
                     <div>
-                      <span className="text-muted-foreground">Completed:</span>{' '}
-                      <span className="font-bold text-emerald-600">{completedImgs}</span>
+                      <span className="text-muted-foreground">Unavailable:</span>{' '}
+                      <span className="font-bold text-foreground">{poolUnavailableCount ?? '—'}</span>
                     </div>
-                    <div className="flex items-center gap-2 min-w-[200px]">
-                      <span className="text-muted-foreground">Completion</span>
+                    <div className="flex min-w-0 flex-[1_1_15rem] items-center gap-2">
+                      <span className="text-muted-foreground">Batch Completion ({completedImgs}/{allocatedImgs})</span>
                       <div className="flex-1 h-2 rounded-full bg-muted overflow-hidden">
                         <div
                           className="h-full bg-primary transition-all"
@@ -1575,8 +1608,8 @@ export function ProjectDetailPage() {
                   No batches assigned yet. Click <strong>Assign Batch</strong> to allocate images to annotators.
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
+                <TableScroll>
+        <table className="w-full text-xs">
                     <thead className="bg-muted/40 text-muted-foreground border-b">
                       <tr>
                         <th className="px-4 py-2.5 text-left font-medium">ID</th>
@@ -1687,26 +1720,41 @@ export function ProjectDetailPage() {
                       })}
                     </tbody>
                   </table>
-                </div>
+                </TableScroll>
               )}
             </Card>
           </TabsContent>
 
           {/* TAB 6: DATASET ASSETS */}
           <TabsContent value="dataset" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">Dataset Pool</h3>
+                <p className="text-xs text-muted-foreground">Prepared images and labels from collection runs in this project.</p>
+              </div>
+              <Button size="sm" onClick={() => openPoolBatch(hasPoolFilters)} disabled={filteredEligibleCount === 0}>
+                <PlusIcon className="mr-1.5 size-4" /> Assign Batch ({filteredEligibleCount} available)
+              </Button>
+            </div>
             <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
-              <div className="flex items-center gap-2 flex-1 max-w-sm">
+              <div className="flex w-full min-w-0 items-center gap-2 sm:max-w-sm">
                 <SearchIcon className="size-4 text-muted-foreground" />
                 <Input
                   placeholder="Search assets by filename or ID..."
                   value={assetSearch}
-                  onChange={(e) => setAssetSearch(e.target.value)}
+                  onChange={(e) => {
+                    setCurrentPage(1)
+                    setAssetSearch(e.target.value)
+                  }}
                   className="h-8 text-xs"
                 />
               </div>
 
               <div className="flex items-center gap-2">
-                <Select value={statusFilter} onValueChange={setStatusFilter}>
+                <Select value={statusFilter} onValueChange={(value) => {
+                  setCurrentPage(1)
+                  setStatusFilter(value)
+                }}>
                   <SelectTrigger className="h-8 text-xs w-[140px]">
                     <SelectValue placeholder="Status" />
                   </SelectTrigger>
@@ -1721,7 +1769,12 @@ export function ProjectDetailPage() {
             </div>
 
             {/* Asset Thumbnails Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,9rem),1fr))] gap-3">
+              {images.length === 0 && (
+                <p className="col-span-full py-8 text-center text-xs text-muted-foreground">
+                  {imageTotal ? 'No images on this page.' : 'No prepared images match the current filters.'}
+                </p>
+              )}
               {images.map((img) => (
                 <div
                   key={img.asset_id}
@@ -1736,20 +1789,39 @@ export function ProjectDetailPage() {
                   />
                   {img.has_annotations && (
                     <div className="absolute top-1.5 right-1.5 bg-green text-txt-button-invert text-[9px] px-1.5 py-0.5 rounded font-medium shadow-sm">
-                      Annotated
+                      {img.nas_annotation_issue ? 'Check NAS label'
+                        : img.needs_annotation ? 'Needs labels'
+                        : img.annotation_origin === 'nas' ? 'NAS labels'
+                        : img.annotation_origin === 'sam3' ? 'AI draft' : 'Annotated'}
                     </div>
                   )}
                   <div className="absolute inset-x-0 bottom-0 p-1.5 bg-gradient-to-t from-black/80 to-transparent text-white text-[10px]">
-                    <p className="truncate font-mono">{img.file_path.split('/').pop()}</p>
+                    <p className="truncate font-mono">{img.original_name || img.file_path.split('/').pop()}</p>
                   </div>
                 </div>
               ))}
             </div>
+            {imageTotal > pageSize && (
+              <div className="flex items-center justify-end gap-2 text-xs">
+                <Button size="sm" variant="outline" disabled={currentPage === 1} onClick={() => setCurrentPage(currentPage - 1)}>
+                  Previous
+                </Button>
+                <span>Page {currentPage} of {Math.ceil(imageTotal / pageSize)}</span>
+                <Button size="sm" variant="outline" disabled={currentPage * pageSize >= imageTotal} onClick={() => setCurrentPage(currentPage + 1)}>
+                  Next
+                </Button>
+              </div>
+            )}
+          </TabsContent>
+
+          {/* TAB 6B: MANUAL ASSIGNMENT */}
+          <TabsContent value="manual_assignment" className="space-y-4">
+            <ManualAssignmentPanel projectId={project.id} />
           </TabsContent>
 
           {/* TAB 7: DATASET VERSIONS */}
           <TabsContent value="versions" className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold">Frozen Dataset Versions</h3>
                 <p className="text-xs text-muted-foreground">
@@ -1817,61 +1889,7 @@ export function ProjectDetailPage() {
             </Card>
           </TabsContent>
 
-          {/* TAB 8: EXPORT */}
-          <TabsContent value="export" className="space-y-4">
-            <Card className="p-5 space-y-4">
-              <div className="space-y-1">
-                <h3 className="font-semibold text-sm">Export Certified Dataset</h3>
-                <p className="text-xs text-muted-foreground">
-                  Generate package archives conforming to the project's task contract ({taskInfo.output}).
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 pt-2">
-                <Card className="p-4 space-y-2 border-primary/20 bg-primary/5">
-                  <span className="font-bold text-xs">YOLO Package (.zip)</span>
-                  <p className="text-[11px] text-muted-foreground">
-                    Includes normalized labels with class mappings.
-                  </p>
-                  <Button size="sm" variant="default" className="w-full h-8 text-xs">
-                    <DownloadIcon className="size-3.5 mr-1.5" /> Download YOLO
-                  </Button>
-                </Card>
-
-                <Card className="p-4 space-y-2">
-                  <span className="font-bold text-xs">COCO JSON (.zip)</span>
-                  <p className="text-[11px] text-muted-foreground">
-                    Standard MS-COCO instances annotation dictionary.
-                  </p>
-                  <Button size="sm" variant="outline" className="w-full h-8 text-xs">
-                    <DownloadIcon className="size-3.5 mr-1.5" /> Download COCO
-                  </Button>
-                </Card>
-
-                <Card className="p-4 space-y-2">
-                  <span className="font-bold text-xs">Pascal VOC XML (.zip)</span>
-                  <p className="text-[11px] text-muted-foreground">
-                    XML annotation files with bboxes.
-                  </p>
-                  <Button size="sm" variant="outline" className="w-full h-8 text-xs">
-                    <DownloadIcon className="size-3.5 mr-1.5" /> Download VOC
-                  </Button>
-                </Card>
-
-                <Card className="p-4 space-y-2">
-                  <span className="font-bold text-xs">LabelMe JSON (.zip)</span>
-                  <p className="text-[11px] text-muted-foreground">
-                    X-AnyLabeling JSON sidecars with polygon contours.
-                  </p>
-                  <Button size="sm" variant="outline" className="w-full h-8 text-xs">
-                    <DownloadIcon className="size-3.5 mr-1.5" /> Download LabelMe
-                  </Button>
-                </Card>
-              </div>
-            </Card>
-          </TabsContent>
-
-          {/* TAB 9: SETTINGS */}
+          {/* TAB 8: SETTINGS */}
           <TabsContent value="settings" className="space-y-6">
             <Card className="p-5 space-y-4">
               <h3 className="font-semibold text-sm">General Project Settings</h3>
@@ -1966,18 +1984,20 @@ export function ProjectDetailPage() {
 
       {/* Collect Data Modal */}
       <Dialog open={showJobModal} onOpenChange={setShowJobModal}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="text-base font-semibold">Launch Collection Run</DialogTitle>
             <DialogDescription className="text-xs">
-              Dispatches multi-connector sourcing for this project. Automatically inherits the project's taxonomy contract, AI filtering thresholds, and storage destination.
+              {!useAutoSources && jobSources.includes('nas_share')
+                ? `Import ${nasMediaType} from /${nasSourceFolder} into this project’s dataset pool.`
+                : 'Collect data using this project’s labels, filtering settings, and storage destination.'}
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleCreateJob} className="space-y-4 pt-1">
             {/* Automatic Project Taxonomy Summary */}
             <div className="p-3.5 rounded-xl border bg-muted/20 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs font-semibold flex items-center gap-1.5 text-foreground">
                   <DatabaseIcon className="size-3.5 text-primary" /> Inherited Project Taxonomy ({taxonomyList.length || project.target_labels?.length || 1} classes)
                 </span>
@@ -1990,7 +2010,7 @@ export function ProjectDetailPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                   {taxonomyList.map((t) => (
                     <div key={t.name} className="p-2.5 rounded-lg border bg-card space-y-1 shadow-2xs">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
                         <span className="font-semibold text-foreground flex items-center gap-1.5">
                           <span className="size-2 rounded-full bg-primary shrink-0" />
                           {t.name}
@@ -2023,7 +2043,7 @@ export function ProjectDetailPage() {
 
             {/* Optional Search Query Override */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <Label className="text-xs font-medium">Search Query Override (Optional)</Label>
                 <span className="text-[10px] text-muted-foreground">Default: Project Taxonomy Prompts</span>
               </div>
@@ -2068,7 +2088,7 @@ export function ProjectDetailPage() {
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <Label className="text-xs font-medium">Data Sourcing Mode *</Label>
                 <div className="flex items-center gap-2">
                   <Button
@@ -2121,8 +2141,16 @@ export function ProjectDetailPage() {
                                 type="checkbox"
                                 checked={isChecked}
                                 onChange={(e) => {
-                                  if (e.target.checked) setJobSources([...jobSources, item.id])
-                                  else setJobSources(jobSources.filter((x) => x !== item.id))
+                                  if (e.target.checked && item.id === 'nas_share') {
+                                    setJobSources(['nas_share'])
+                                    setShowJobModal(false)
+                                    setActiveTab('sources')
+                                    void loadNasSourceFolders(nasSourceFolder)
+                                  } else if (e.target.checked) {
+                                    setJobSources([...jobSources.filter((source) => source !== 'nas_share'), item.id])
+                                  } else {
+                                    setJobSources(jobSources.filter((source) => source !== item.id))
+                                  }
                                 }}
                                 className="mt-0.5"
                               />
@@ -2224,7 +2252,7 @@ export function ProjectDetailPage() {
 
       {/* Manifest Viewer Dialog */}
       <Dialog open={Boolean(selectedManifest)} onOpenChange={() => setSelectedManifest(null)}>
-        <DialogContent className="max-w-xl max-h-[80vh] overflow-y-auto">
+        <DialogContent className="max-w-xl">
           <DialogHeader>
             <DialogTitle className="text-sm font-semibold">Dataset Version Manifest</DialogTitle>
           </DialogHeader>
@@ -2240,7 +2268,8 @@ export function ProjectDetailPage() {
           <DialogHeader>
             <DialogTitle className="text-base font-semibold">Assign Batch</DialogTitle>
             <DialogDescription className="text-xs">
-              Available unassigned images in this project: <strong className="text-foreground">{selectedCount}</strong>
+              {batchUsesFilters ? 'Available images matching pool filters' : 'Available images in this project'}{' '}
+              <strong className="text-foreground">{totalEligibleCount}</strong>
             </DialogDescription>
           </DialogHeader>
 
@@ -2257,7 +2286,7 @@ export function ProjectDetailPage() {
                 <Input
                   type="number"
                   min={1}
-                  max={Math.max(1, selectedCount)}
+                  max={Math.max(1, totalEligibleCount)}
                   value={maxImagesToBatch}
                   onChange={(e) => {
                     setBatchFormError(null)
@@ -2271,7 +2300,7 @@ export function ProjectDetailPage() {
                 <Input
                   type="number"
                   min={1}
-                  max={Math.max(1, maxImagesToBatch || selectedCount)}
+                  max={Math.max(1, maxImagesToBatch || totalEligibleCount)}
                   value={imagesPerBatch}
                   onChange={(e) => {
                     setBatchFormError(null)
@@ -2306,24 +2335,16 @@ export function ProjectDetailPage() {
               </Select>
             </div>
 
-            <div className="p-2.5 rounded-md border bg-muted/30 text-[11px] space-y-1">
-              <div>
-                Will create <span className="font-bold text-foreground">{calculatedBatches.length} batch(es)</span> for{' '}
-                <span className="font-bold text-foreground">{effectiveBatchTotal}</span> of{' '}
-                <span className="font-bold text-foreground">{selectedCount}</span> available images.
-              </div>
-              {calculatedBatches.length > 0 && (
-                <div className="text-muted-foreground font-mono">
-                  Batches: {calculatedBatches.map((b) => `${b.count}`).join(', ')}
-                </div>
-              )}
-            </div>
+            <p className="rounded-md border bg-muted/30 p-2.5 text-[11px]">
+              Assign <strong>{effectiveBatchTotal}</strong> of <strong>{totalEligibleCount}</strong> available images in
+              batches of up to <strong>{imagesPerBatch}</strong>.
+            </p>
 
             <DialogFooter className="pt-2">
               <Button type="button" variant="outline" size="sm" onClick={() => setShowBatchModal(false)}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={submittingBatches || selectedCount === 0}>
+              <Button type="submit" size="sm" disabled={submittingBatches || totalEligibleCount === 0}>
                 {submittingBatches ? 'Assigning Batches...' : 'Assign Batch'}
               </Button>
             </DialogFooter>
@@ -2333,7 +2354,7 @@ export function ProjectDetailPage() {
 
       {/* Asset Preview Modal */}
       <Dialog open={Boolean(previewAsset)} onOpenChange={(open) => !open && setPreviewAsset(null)}>
-        <DialogContent className="max-w-3xl w-[calc(100vw-2rem)] overflow-hidden">
+        <DialogContent className="max-w-3xl">
           <DialogHeader className="min-w-0 pr-8">
             <DialogTitle
               className="text-sm font-semibold truncate"
@@ -2344,7 +2365,7 @@ export function ProjectDetailPage() {
           </DialogHeader>
           {previewAsset && (
             <div className="space-y-3 min-w-0">
-              <div className="rounded-lg border bg-black flex items-center justify-center h-[380px] sm:h-[420px] w-full overflow-hidden">
+              <div className="rounded-lg border bg-black flex items-center justify-center h-[min(46dvh,26.25rem)] w-full overflow-hidden">
                 <img
                   src={previewAsset.thumbnail_url || `/api/v1/handoff/assets/${previewAsset.asset_id}/file`}
                   alt=""
@@ -2373,7 +2394,9 @@ export function ProjectDetailPage() {
                 <div className="p-2 border rounded bg-bg-sunken min-w-0 col-span-2 sm:col-span-1">
                   <span className="text-muted-foreground block text-[10px]">Annotation:</span>
                   <Badge variant={previewAsset.has_annotations ? "default" : "secondary"} className="text-[10px] max-w-full truncate">
-                    {previewAsset.has_annotations ? "SAM 3 Annotated" : "Pending"}
+                    {previewAsset.nas_annotation_issue ? "Check NAS label"
+                      : previewAsset.needs_annotation ? "Needs labels"
+                      : previewAsset.has_annotations ? "Annotated" : "Pending"}
                   </Badge>
                 </div>
               </div>

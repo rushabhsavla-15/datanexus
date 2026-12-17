@@ -58,6 +58,7 @@ export interface ProjectImageItem {
   source_type: string
   source_url: string | null
   file_path: string
+  original_name?: string | null
   thumbnail_url: string | null
   file_size_bytes: number
   width: number | null
@@ -67,6 +68,9 @@ export interface ProjectImageItem {
   dedup_score: number | null
   annotation_path?: string | null
   has_annotations?: boolean
+  annotation_origin?: string | null
+  needs_annotation?: boolean
+  nas_annotation_issue?: string | null
   created_at: string
 }
 
@@ -127,6 +131,8 @@ export function getProjectStatistics(id: string): Promise<ProjectStatistics> {
 export interface ProjectAssetEligibilitySummary {
   project_id: string
   total_assets: number
+  pool_assets: number
+  assigned_pool_assets: number
   eligible_assets: number
   assigned_assets: number
   completed_assets: number
@@ -172,7 +178,7 @@ export function createDynamicProjectBatches(
     annotator_user_id?: number | null
     asset_ids?: string[]
     select_all_matching?: boolean
-    status?: string
+    status_filter?: string
     source_type?: string
     search?: string
   }
@@ -185,7 +191,7 @@ export function createDynamicProjectBatches(
 
 export function getProjectImages(
   id: string,
-  params?: { page?: number; page_size?: number; status?: string; source_type?: string; search?: string }
+  params?: { page?: number; page_size?: number; status?: string; source_type?: string; search?: string; pool_only?: boolean }
 ): Promise<ProjectImagesResponse> {
   return apiFetch<ProjectImagesResponse>(`/api/v1/projects/${id}/images`, { query: params })
 }
@@ -228,6 +234,7 @@ export interface ProjectJobItem {
   name: string
   query: string
   status: string
+  preparation_status?: string | null
   sources: string[]
   target_count: number
   total_discovered: number

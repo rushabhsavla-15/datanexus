@@ -1486,6 +1486,7 @@ def discover_nas_share(self, job_id: str, job_source_task_id: str):
             params,
             min_resolution=tuple(job.config.get("min_resolution", (64, 64))),
             source_folder=nas_config.get("source_folder"),
+            media_type=nas_config.get("media_type", "mixed"),
             video_fps=float(nas_config.get("video_fps", 1.0) or 1.0),
             max_frames_per_video=int(nas_config.get("max_frames_per_video", 120) or 120),
         )
@@ -1559,7 +1560,7 @@ def discover_nas_share(self, job_id: str, job_source_task_id: str):
         task_repo.set_status(task_uuid, JobSourceTaskStatus.DOWNLOADING)
         db.commit()
 
-    initial_batch = new_item_dicts[:25]
+    initial_batch = new_item_dicts[:1 if nas_config.get("media_type") == "videos" else 25]
     download_group = [download_nas_share_shard.s(job_id, job_source_task_id, item) for item in initial_batch]
     chord(download_group)(on_source_finished.s(job_id, job_source_task_id))
     unbind_context()

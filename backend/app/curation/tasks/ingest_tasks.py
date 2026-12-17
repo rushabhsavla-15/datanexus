@@ -17,9 +17,10 @@ import logging
 import shutil
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from pathlib import Path
 
-from app.curation.connectors.base import RawAssetDraft, SourceItem
+from app.curation.connectors.base import RawAssetDraft, SourceItem, limited_concurrency
 from app.curation.connectors.coco_connector import CocoConnector
 from app.curation.connectors.davis_connector import DavisConnector
 from app.curation.connectors.kaggle_connector import KaggleConnector, KaggleDatasetUnavailable
@@ -286,68 +287,69 @@ def _run_item_download(
                             continue
 
                         draft_meta = getattr(draft, "metadata", None) or {}
-                        video_extra_flags = {}
-                        if "frame_index" in draft_meta:
-                            video_extra_flags["video_frame_index"] = draft_meta["frame_index"]
-                        if "video_timestamp_s" in draft_meta:
-                            video_extra_flags["video_timestamp_s"] = draft_meta["video_timestamp_s"]
+                        if not draft_meta.get("nas_image_import"):
+                            video_extra_flags = {}
+                            if "frame_index" in draft_meta:
+                                video_extra_flags["video_frame_index"] = draft_meta["frame_index"]
+                            if "video_timestamp_s" in draft_meta:
+                                video_extra_flags["video_timestamp_s"] = draft_meta["video_timestamp_s"]
 
-                        from app.curation.services.relevance_gate_service import evaluate_transient_candidate_and_annotate
-                        sam3_submissions += 1
-                        outcome, score, ann_json_path = evaluate_transient_candidate_and_annotate(
-                            image_path=draft.local_tmp_path,
-                            query=job_query,
-                            threshold=relevance_thresh,
-                            min_resolution=min_res,
-                            task_type=single_pass_task_type,
-                            taxonomy_labels=single_pass_labels,
-                            label_prompts=single_pass_prompts,
-                            mask_threshold=single_pass_mask_thresh,
-                            mask_fineness=single_pass_mask_fineness,
-                            annotation_confidence_threshold=annotation_confidence,
-                            nms_iou_threshold=nms_iou,
-                            annotation_out_dir=single_pass_ann_dir,
-                            extra_flags=video_extra_flags or None,
-                        )
-                        if outcome == "accept" and ann_json_path:
-                            draft.annotation_tmp_path = Path(ann_json_path)
-                            draft.annotation_format = "coco_json"
-                        if outcome != "accept":
-                            try:
-                                with session_scope() as db_sess:
-                                    from app.curation.db.models.asset import Asset
-                                    from app.curation.db.repositories.asset_repository import AssetRepository
-                                    asset_repo = AssetRepository(db_sess)
-                                    rej_asset = Asset(
-                                        id=uuid.uuid4(),
-                                        job_id=job_uuid,
-                                        job_source_task_id=task_uuid,
-                                        source_type=source_type.value if hasattr(source_type, 'value') else str(source_type),
-                                        source_item_id=draft.source_item_id or str(uuid.uuid4()),
-                                        source_url=draft.source_url,
-                                        original_name=draft.original_name or "image.jpg",
-                                        status=AssetStatus.RELEVANCE_REJECTED,
-                                        relevance_score=score,
-                                        annotation_format="none",
-                                        classes=[],
-                                        asset_metadata={},
-                                        nas_path=None,
-                                    )
-                                    asset_repo.upsert(rej_asset)
-                            except Exception as db_err:
-                                logger.warning(f"Could not record rejected asset row: {db_err}")
+                            from app.curation.services.relevance_gate_service import evaluate_transient_candidate_and_annotate
+                            sam3_submissions += 1
+                            outcome, score, ann_json_path = evaluate_transient_candidate_and_annotate(
+                                image_path=draft.local_tmp_path,
+                                query=job_query,
+                                threshold=relevance_thresh,
+                                min_resolution=min_res,
+                                task_type=single_pass_task_type,
+                                taxonomy_labels=single_pass_labels,
+                                label_prompts=single_pass_prompts,
+                                mask_threshold=single_pass_mask_thresh,
+                                mask_fineness=single_pass_mask_fineness,
+                                annotation_confidence_threshold=annotation_confidence,
+                                nms_iou_threshold=nms_iou,
+                                annotation_out_dir=single_pass_ann_dir,
+                                extra_flags=video_extra_flags or None,
+                            )
+                            if outcome == "accept" and ann_json_path:
+                                draft.annotation_tmp_path = Path(ann_json_path)
+                                draft.annotation_format = "coco_json"
+                            if outcome != "accept":
+                                try:
+                                    with session_scope() as db_sess:
+                                        from app.curation.db.models.asset import Asset
+                                        from app.curation.db.repositories.asset_repository import AssetRepository
+                                        asset_repo = AssetRepository(db_sess)
+                                        rej_asset = Asset(
+                                            id=uuid.uuid4(),
+                                            job_id=job_uuid,
+                                            job_source_task_id=task_uuid,
+                                            source_type=source_type.value if hasattr(source_type, 'value') else str(source_type),
+                                            source_item_id=draft.source_item_id or str(uuid.uuid4()),
+                                            source_url=draft.source_url,
+                                            original_name=draft.original_name or "image.jpg",
+                                            status=AssetStatus.RELEVANCE_REJECTED,
+                                            relevance_score=score,
+                                            annotation_format="none",
+                                            classes=[],
+                                            asset_metadata={},
+                                            nas_path=None,
+                                        )
+                                        asset_repo.upsert(rej_asset)
+                                except Exception as db_err:
+                                    logger.warning(f"Could not record rejected asset row: {db_err}")
 
-                            # Only delete ephemeral scratch files; never delete files from shared dataset cache
-                            if not str(draft.local_tmp_path).startswith(shared_cache_prefix) and "roboflow_cache" not in str(draft.local_tmp_path):
-                                draft.local_tmp_path.unlink(missing_ok=True)
-                            if draft.annotation_tmp_path and not str(draft.annotation_tmp_path).startswith(shared_cache_prefix) and "roboflow_cache" not in str(draft.annotation_tmp_path):
-                                draft.annotation_tmp_path.unlink(missing_ok=True)
-                            mark_draft_reservation_failed(draft)
-                            rejected += 1
-                            on_progress({"rejected": 1})
-                            continue
-                        else:
-                            relevance_score = score
+                                # Only delete ephemeral scratch files; never delete files from shared dataset cache
+                                if not str(draft.local_tmp_path).startswith(shared_cache_prefix) and "roboflow_cache" not in str(draft.local_tmp_path):
+                                    draft.local_tmp_path.unlink(missing_ok=True)
+                                if draft.annotation_tmp_path and not str(draft.annotation_tmp_path).startswith(shared_cache_prefix) and "roboflow_cache" not in str(draft.annotation_tmp_path):
+                                    draft.annotation_tmp_path.unlink(missing_ok=True)
+                                mark_draft_reservation_failed(draft)
+                                rejected += 1
+                                on_progress({"rejected": 1})
+                                continue
+                            else:
+                                relevance_score = score
 
                     standardize_and_promote_sync(
                         job_uuid, task_uuid, source_type, draft, min_res, relevance_score=relevance_score
@@ -1134,7 +1136,12 @@ def download_nas_share_shard(self, job_id: str, job_source_task_id: str, item_di
         nas_cfg = (task.job.config.get("nas_share") or {}) if task and task.job else {}
         nas_source_folder = nas_cfg.get("source_folder")
         nas_video_fps = float(nas_cfg.get("video_fps", 1.0) or 1.0)
-        nas_max_frames = int(nas_cfg.get("max_frames_per_video", 120) or 120)
+        nas_media_type = nas_cfg.get("media_type", "mixed")
+        configured_max_frames = nas_cfg.get("max_frames_per_video", 120)
+        # Only video-only runs can opt out explicitly. Older job snapshots retain their defaults.
+        nas_max_frames = (
+            None if nas_media_type == "videos" and configured_max_frames is None else int(configured_max_frames or 120)
+        )
         from app.curation.connectors.adaptive_frame_selector import AdaptiveFrameConfig
         adaptive_cfg = AdaptiveFrameConfig.from_nas_config(nas_cfg)
 
@@ -1149,6 +1156,7 @@ def download_nas_share_shard(self, job_id: str, job_source_task_id: str, item_di
             video_fps=nas_video_fps,
             max_frames_per_video=nas_max_frames,
             adaptive_config=adaptive_cfg,
+            media_type=nas_media_type,
         )
         if params is not None
         else None
@@ -1162,7 +1170,16 @@ def download_nas_share_shard(self, job_id: str, job_source_task_id: str, item_di
             raise FatalConnectorError("NAS is not configured")
         yield from connector.fetch(item, workdir, checkpoint, should_stop, on_progress, admit_candidate=admit_candidate)
 
-    result = _run_item_download(job_id, job_source_task_id, SourceType.NAS_SHARE, shard_id, fetch, bound_task=self)
+    with ExitStack() as leases:
+        if nas_media_type == "videos":
+            try:
+                leases.enter_context(limited_concurrency(
+                    settings.work_root / "_shared_cache" / "nas_video_shards",
+                    f"{job_source_task_id}-{shard_id}", 1, max_wait_s=0,
+                ))
+            except TimeoutError:
+                return {"item": shard_id, "already_running": True}
+        result = _run_item_download(job_id, job_source_task_id, SourceType.NAS_SHARE, shard_id, fetch, bound_task=self)
     if connector is not None and connector.last_video_stats:
         total_sel = sum(s.get("selected_frames", 0) for s in connector.last_video_stats)
         for vs in connector.last_video_stats:

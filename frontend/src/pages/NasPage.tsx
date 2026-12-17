@@ -24,7 +24,7 @@ export function NasPage() {
         }
       />
 
-      <div className="flex flex-col gap-4 p-6">
+      <div className="flex flex-col gap-4 page-gutter">
         <p className="max-w-3xl text-sm text-muted-foreground">
           Connect a network drive to collect images from it as a source and, optionally, to keep the images that
           pass filtering. Credentials are encrypted and never shown again after saving.

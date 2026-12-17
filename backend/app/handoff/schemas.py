@@ -21,3 +21,4 @@ class HandoffStatusOut(BaseModel):
     dataset_id: Optional[int] = None
     dataset_name: Optional[str] = None
     created_at: Optional[datetime] = None
+    preparation_status: Optional[str] = None

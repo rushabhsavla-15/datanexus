@@ -76,7 +76,7 @@ export function UsersPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         {error && (
           <div className="rounded-md bg-destructive/15 p-4 text-sm text-destructive">{error}</div>
         )}

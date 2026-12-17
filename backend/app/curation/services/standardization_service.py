@@ -348,7 +348,11 @@ class StandardizationService:
             annotation_format=annotation_format,
             annotation_nas_path=annotation_nas_path,
             classes=draft.classes,
-            status=AssetStatus.RELEVANCE_PASSED if relevance_score is not None else AssetStatus.PROMOTED,
+            status=(
+                AssetStatus.RELEVANCE_PASSED
+                if relevance_score is not None or metadata.get("nas_image_import")
+                else AssetStatus.PROMOTED
+            ),
             relevance_score=relevance_score,
             asset_metadata=metadata,
             promoted_at=datetime.now(timezone.utc),

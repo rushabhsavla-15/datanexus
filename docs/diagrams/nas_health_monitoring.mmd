@@ -1,0 +1,18 @@
+sequenceDiagram
+    participant Beat as Celery Beat
+    participant Worker as NAS monitor task
+    participant Redis
+    participant NAS
+    participant API as Status APIs
+    participant Web as NAS status pill
+    Beat->>Worker: Schedule nominally every 15 seconds
+    Worker->>Redis: Acquire nas:health:lock
+    Worker->>NAS: Check TCP reachability
+    Worker->>Redis: Store nas:health:current with TTL
+    opt Disconnected to connected
+        Worker->>Redis: Acquire reconnect guard
+        Worker->>Worker: Dispatch transfer reconciliation
+    end
+    Web->>API: Poll cached NAS state
+    API->>Redis: Read snapshot and assess staleness
+    API-->>Web: Return reachability and checked time

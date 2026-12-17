@@ -1,3 +1,5 @@
+import { TableScroll } from '@/components/ui/table'
+import { MobileNavigation } from '@/components/layout/Sidebar'
 import { useEffect, useMemo, useState } from 'react'
 import { BarChart3, Download, RefreshCw } from 'lucide-react'
 
@@ -54,7 +56,7 @@ const display = (value: Value | undefined, key = '') => {
   return value.toLocaleString(undefined, { maximumFractionDigits: 1 })
 }
 
-const panel = 'rounded-xl border border-line-subtlest bg-bg-surface p-5'
+const panel = 'min-w-0 rounded-xl border border-line-subtlest bg-bg-surface p-3 sm:p-5'
 const control = 'rounded-md border border-line-subtlest bg-bg-surface px-3 py-2 text-sm text-txt disabled:opacity-50'
 const action = 'rounded-md bg-primary px-3 py-2 text-sm font-semibold text-txt-button-invert disabled:opacity-50'
 
@@ -73,7 +75,7 @@ function Table({ title, columns, rows }: { title: string; columns: string[]; row
   return <section className={panel}>
     <h2 className="mb-3 text-lg font-semibold">{title}</h2>
     {!rows.length ? <p className="text-sm text-txt-subtler">No records for this selection.</p> :
-      <div className="overflow-x-auto">
+      <TableScroll>
         <table className="w-full text-left text-sm">
           <thead className="border-y border-line-subtlest bg-bg-sunken"><tr>{columns.map(key =>
             <th key={key} scope="col" className="whitespace-nowrap px-3 py-2"
@@ -84,8 +86,8 @@ function Table({ title, columns, rows }: { title: string; columns: string[]; row
             <tr key={index} className="border-b border-line-subtlest">{columns.map(key =>
               <td className="px-3 py-2 align-top" key={key}>{display(row[key], key)}</td>)}</tr>)}</tbody>
         </table>
-      </div>}
-    {rows.length > 20 && <div className="mt-3 flex items-center gap-2 text-sm">
+      </TableScroll>}
+    {rows.length > 20 && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
       <button className={control} disabled={!current} onClick={() => setPage(current - 1)}>Previous</button>
       <span>{current * 20 + 1}–{Math.min(rows.length, (current + 1) * 20)} of {rows.length}</span>
       <button className={control} disabled={(current + 1) * 20 >= rows.length} onClick={() => setPage(current + 1)}>Next</button>
@@ -97,8 +99,8 @@ function Bars({ title, values, scale }: { title: string; values: [string, number
   const maximum = scale ?? Math.max(1, ...values.map(([, value]) => value))
   return <section className={panel}>
     <h2 className="mb-3 text-lg font-semibold">{title}</h2>
-    {values.map(([name, value], index) => <div key={index} className="mb-2 grid grid-cols-[9rem_1fr_3rem] items-center gap-3 text-sm">
-      <span>{name}</span><div className="h-2 rounded bg-bg-sunken"><div className="h-full rounded bg-primary" style={{ width: `${100 * value / maximum}%` }} /></div>
+    {values.map(([name, value], index) => <div key={index} className="mb-2 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 text-sm sm:grid-cols-[minmax(7rem,9rem)_minmax(0,1fr)_auto]">
+      <span className="wrap-anywhere">{name}</span><div className="col-span-full row-start-2 h-2 min-w-0 rounded bg-bg-sunken sm:col-span-1 sm:row-start-auto"><div className="h-full rounded bg-primary" style={{ width: `${100 * value / maximum}%` }} /></div>
       <span className="text-right tabular-nums">{value.toLocaleString()}</span>
     </div>)}
   </section>
@@ -204,9 +206,9 @@ export function ReportsPage() {
     } catch (error) { setError(error instanceof Error ? error.message : 'Generation failed') }
   }
 
-  return <main className="mx-auto max-w-screen-2xl space-y-5 p-6">
+  return <main className="w-full space-y-5 page-gutter">
     <header className="flex flex-wrap items-start justify-between gap-4">
-      <div><h1 className="flex items-center gap-2 text-2xl font-bold"><BarChart3 className="size-6 text-primary" /> Reports &amp; Analytics</h1>
+      <div className="min-w-0"><div className="flex items-center gap-2"><MobileNavigation /><h1 className="flex min-w-0 items-center gap-2 text-xl font-bold sm:text-2xl"><BarChart3 className="size-6 shrink-0 text-primary" /> Reports &amp; Analytics</h1></div>
         <p className="mt-1 text-sm text-txt-subtler">Daily annotation activity, project backlog, and review turnaround.</p></div>
       <div className="flex flex-wrap gap-2">
         <select aria-label="Download report type" className={control} value={reportType} onChange={e => setReportType(e.target.value)}>
@@ -219,12 +221,12 @@ export function ReportsPage() {
     </header>
     <section className={`${panel} space-y-3`}>
       <div className="flex flex-wrap items-end gap-3">
-        <label className="grid text-sm">From<input aria-label="From" className={control} type="date" value={first || report?.first || ''} onChange={e => { setHistoryDay(''); setComparison(''); setFirst(e.target.value) }} /></label>
-        <label className="grid text-sm">To<input aria-label="To" className={control} type="date" value={last || report?.last || ''} onChange={e => { setHistoryDay(''); setComparison(''); setLast(e.target.value) }} /></label>
-        <label className="grid text-sm">Project<select aria-label="Project" className={control} value={project} onChange={e => setProject(e.target.value)}>
+        <label className="grid min-w-0 max-w-full text-sm [&>select]:w-full">From<input aria-label="From" className={control} type="date" value={first || report?.first || ''} onChange={e => { setHistoryDay(''); setComparison(''); setFirst(e.target.value) }} /></label>
+        <label className="grid min-w-0 max-w-full text-sm [&>select]:w-full">To<input aria-label="To" className={control} type="date" value={last || report?.last || ''} onChange={e => { setHistoryDay(''); setComparison(''); setLast(e.target.value) }} /></label>
+        <label className="grid min-w-0 max-w-full text-sm [&>select]:w-full">Project<select aria-label="Project" className={control} value={project} onChange={e => setProject(e.target.value)}>
           <option value="">All accessible projects</option>{projects.map(row => <option key={row.id} value={String(row.id)}>{row.name}</option>)}
         </select></label>
-        <label className="grid text-sm">Annotator<select aria-label="Annotator" className={control} value={annotator} onChange={e => setAnnotator(e.target.value)}>
+        <label className="grid min-w-0 max-w-full text-sm [&>select]:w-full">Annotator<select aria-label="Annotator" className={control} value={annotator} onChange={e => setAnnotator(e.target.value)}>
           <option value="">All accessible annotators</option>{annotators.map(row => <option key={row.id} value={String(row.id)}>{row.name}</option>)}
         </select></label>
         <button aria-label="Refresh reports" className={control} onClick={() => setRefresh(n => n + 1)}><RefreshCw className="size-4" /></button>
@@ -260,7 +262,7 @@ export function ReportsPage() {
       query={comparison && report ? { ...query, first: report.first, last: report.last } : query}
       zone={report?.timezone} selectAnnotator={setAnnotator} selectProject={setProject} />}
     {!busy && report && tab === 'Overview' && <>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{[
+      <div className="summary-grid gap-3">{[
         ['Active projects', snapshot.active_projects], ['Active annotators', snapshot.active_annotators],
         ...flow.slice(0, 4).map(key => [label(key), totals[key]]),
         ['Re-annotation pending', snapshot.pending_rework], ['Unfinished allocated', snapshot.unfinished_allocated],

@@ -41,7 +41,15 @@ export function JobDetailPage() {
         .then((data) => setHandoff(data))
         .catch(() => {})
     }
-  }, [jobId])
+  }, [jobId, job?.status])
+
+  useEffect(() => {
+    if (!jobId || handoff?.preparation_status !== 'QUEUED') return
+    const timer = window.setInterval(() => {
+      getHandoffStatus(jobId).then(setHandoff).catch(() => {})
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [jobId, handoff?.preparation_status])
 
   const handleSendToAnnotation = async () => {
     if (!jobId) return
@@ -91,23 +99,20 @@ export function JobDetailPage() {
               <Button asChild variant="outline" size="sm">
                 <Link to={`/jobs/${job.id}/assets`}>View assets</Link>
               </Button>
-              {handoff?.dataset_id ? (
-                <Button asChild variant="outline" size="sm" className="border-line-green text-green-text hover:bg-green-lightest">
-                  <Link to={`/annotation/datasets/${handoff.dataset_id}`}>
-                    <CheckCircleIcon className="mr-1.5 size-3.5 text-green-text" />
-                    In Annotation (ID: {handoff.dataset_id})
+              {handoff?.preparation_status === 'READY' && (
+                <Button asChild variant="outline" size="sm">
+                  <Link to={backProjectId ? `/projects/${backProjectId}?tab=dataset` : `/annotation/datasets/${handoff.dataset_id}`}>
+                    <CheckCircleIcon className="mr-1.5 size-3.5" /> Open Dataset
                   </Link>
                 </Button>
-              ) : (
-                <Button
-                  variant="default"
-                  size="sm"
-                  onClick={handleSendToAnnotation}
-                  disabled={handoffLoading}
-                  className="bg-primary text-primary-foreground"
-                >
+              )}
+              {handoff?.preparation_status === 'QUEUED' && (
+                <span className="text-xs text-muted-foreground">Preparing dataset</span>
+              )}
+              {(handoff?.preparation_status === 'ERROR' || (!handoff?.dataset_id && ['completed', 'completed_partial'].includes(job.status))) && (
+                <Button size="sm" onClick={handleSendToAnnotation} disabled={handoffLoading}>
                   <SendIcon className="mr-1.5 size-3.5" />
-                  {handoffLoading ? 'Sending...' : 'Send to Annotation'}
+                  {handoffLoading ? 'Queueing…' : handoff?.preparation_status === 'ERROR' ? 'Retry Preparation' : 'Prepare for Annotation'}
                 </Button>
               )}
             </>
@@ -115,7 +120,7 @@ export function JobDetailPage() {
         }
       />
 
-      <div className="flex flex-col gap-4 p-6">
+      <div className="flex flex-col gap-4 page-gutter">
         {isLoading && <Skeleton className="h-40 w-full" />}
 
         {error && (

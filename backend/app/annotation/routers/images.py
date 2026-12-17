@@ -152,7 +152,9 @@ def download_assigned_image(
                 rel_norm = file_rec.normalized_path.lstrip("/")
                 nas_cands = []
                 if assignment.workspace_path:
-                    nas_cands.append(f"{assignment.workspace_path.strip('/').rstrip('/')}/{rel_norm}")
+                    ws_clean = assignment.workspace_path.strip('/').rstrip('/')
+                    nas_cands.append(f"{ws_clean}/{file_rec.basename}")
+                    nas_cands.append(f"{ws_clean}/{rel_norm}")
                 nas_cands.append(f"{ds.remote_path.strip('/').rstrip('/')}/{rel_norm}")
                 with open_client(NasConfigService(db).params_for(cfg)) as client:
                     for nas_rel in nas_cands:
@@ -329,14 +331,16 @@ def get_assigned_item_annotation(
                 pass
         if annotation_json is None:
             try:
-                import uuid as _uuid
                 from sqlalchemy import text
+                from app.curation.domain.nas_video_sequence import catalog_asset_id
                 from app.curation.connectors.nas.base import open_client
                 from app.curation.services.nas_config_service import NasConfigService
-                _uuid.UUID(stem)
+                asset_id = catalog_asset_id(file_rec.basename)
+                if asset_id is None:
+                    raise ValueError("File does not have an asset ID")
                 row = db.execute(
                     text("SELECT nas_path, annotation_nas_path FROM curation.assets WHERE id = :aid LIMIT 1"),
-                    {"aid": stem},
+                    {"aid": str(asset_id)},
                 ).first()
                 if row:
                     nas_path, ann_nas_path = row[0], row[1]
@@ -348,7 +352,7 @@ def get_assigned_item_annotation(
                     if not rel_ann and nas_path and str(nas_path).startswith("nas://"):
                         img_p = Path(nas_path[len("nas://"):].lstrip("/"))
                         if img_p.parent.name == "images":
-                            rel_ann = str(img_p.parent.parent / "annotations" / f"{stem}.json")
+                            rel_ann = str(img_p.parent.parent / "annotations" / img_p.with_suffix(".json").name)
                     if rel_ann:
                         cfg = NasConfigService(db).get()
                         if cfg is not None:
@@ -455,6 +459,17 @@ def download_assignment_bundle(
             relative_path = file_rec.normalized_path
 
         cache_path = get_assignment_cache_path(assignment.id, relative_path)
+        if not cache_path.is_file() and relative_path.startswith("images/"):
+            alt_rel = relative_path[len("images/"):]
+            alt_cache = get_assignment_cache_path(assignment.id, alt_rel)
+            if alt_cache.is_file():
+                relative_path = alt_rel
+                cache_path = alt_cache
+        if not cache_path.is_file():
+            alt_cache = get_assignment_cache_path(assignment.id, file_rec.normalized_path)
+            if alt_cache.is_file():
+                relative_path = file_rec.normalized_path
+                cache_path = alt_cache
         if not cache_path.is_file():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -496,21 +511,20 @@ def download_assignment_bundle(
 
                     if missing_stems:
                         try:
-                            import uuid as _uuid
                             from sqlalchemy import text
                             from app.curation.connectors.nas.base import open_client
+                            from app.curation.domain.nas_video_sequence import catalog_asset_id
                             from app.curation.services.nas_config_service import NasConfigService
-                            valid_uuids = []
-                            for st in missing_stems:
-                                try:
-                                    _uuid.UUID(st)
-                                    valid_uuids.append(st)
-                                except ValueError:
-                                    pass
-                            if valid_uuids:
+
+                            missing_by_asset = {}
+                            for stem, destination in missing_stems.items():
+                                asset_id = catalog_asset_id(f"{stem}.json")
+                                if asset_id is not None:
+                                    missing_by_asset[str(asset_id)] = destination
+                            if missing_by_asset:
                                 rows = db.execute(
                                     text("SELECT id::text, nas_path, annotation_nas_path FROM curation.assets WHERE id::text = ANY(:ids)"),
-                                    {"ids": valid_uuids},
+                                    {"ids": list(missing_by_asset)},
                                 ).fetchall()
                                 to_fetch = []
                                 for aid, nas_path, ann_nas_path in rows:
@@ -522,9 +536,9 @@ def download_assignment_bundle(
                                     if not rel_ann and nas_path and str(nas_path).startswith("nas://"):
                                         img_p = Path(nas_path[len("nas://"):].lstrip("/"))
                                         if img_p.parent.name == "images":
-                                            rel_ann = str(img_p.parent.parent / "annotations" / f"{aid}.json")
-                                    if rel_ann and aid in missing_stems:
-                                        to_fetch.append((rel_ann, missing_stems[aid]))
+                                            rel_ann = str(img_p.parent.parent / "annotations" / img_p.with_suffix(".json").name)
+                                    if rel_ann and aid in missing_by_asset:
+                                        to_fetch.append((rel_ann, missing_by_asset[aid]))
                                 if to_fetch:
                                     cfg = NasConfigService(db).get()
                                     if cfg is not None:
@@ -539,10 +553,61 @@ def download_assignment_bundle(
                         except Exception:
                             pass
 
+                        # Also check DatasetFile (category == 'JSON') for any remaining missing stems (NAS-only datasets)
+                        still_missing = {st: dest for st, dest in missing_stems.items() if not dest.is_file()}
+                        if still_missing and dataset and dataset.remote_path:
+                            try:
+                                from app.curation.connectors.nas.base import open_client
+                                from app.curation.services.nas_config_service import NasConfigService
+
+                                cfg = NasConfigService(db).get()
+                                if cfg is not None:
+                                    json_rows = (
+                                        db.query(DatasetFile.normalized_path, DatasetFile.basename)
+                                        .filter(
+                                            DatasetFile.dataset_id == dataset.id,
+                                            DatasetFile.category == "JSON",
+                                        )
+                                        .all()
+                                    )
+                                    json_by_stem = {}
+                                    for jp, jb in json_rows:
+                                        st = Path(jb).stem
+                                        if st in still_missing and st not in json_by_stem:
+                                            json_by_stem[st] = jp
+
+                                    if json_by_stem:
+                                        clean_ds_root = dataset.remote_path.strip("/").rstrip("/")
+                                        ws_clean = assignment.workspace_path.strip("/").rstrip("/") if assignment.workspace_path else ""
+                                        with open_client(NasConfigService(db).params_for(cfg)) as client:
+                                            for st, jp in json_by_stem.items():
+                                                dest_json = still_missing[st]
+                                                cands = [f"{clean_ds_root}/{jp.lstrip('/')}"]
+                                                if ws_clean:
+                                                    cands.insert(0, f"{ws_clean}/{Path(jp).name}")
+                                                for nas_rel in cands:
+                                                    try:
+                                                        if client.exists(nas_rel):
+                                                            dest_json.parent.mkdir(parents=True, exist_ok=True)
+                                                            client.download(nas_rel, dest_json)
+                                                            break
+                                                    except Exception:
+                                                        pass
+                            except Exception:
+                                pass
+
+                    # Determine flat arcnames (so X-AnyLabeling always sees image + JSON at top level of current/)
+                    base_counts: Dict[str, int] = {}
+                    for _, rp, _ in batch_entries:
+                        bn = Path(rp).name
+                        base_counts[bn] = base_counts.get(bn, 0) + 1
+
                     added_names = set()
                     for _, relative_path, cache_path in batch_entries:
-                        zf.write(cache_path, arcname=relative_path)
-                        added_names.add(relative_path)
+                        bn = Path(relative_path).name
+                        img_arc = bn if base_counts.get(bn, 0) == 1 else relative_path
+                        zf.write(cache_path, arcname=img_arc)
+                        added_names.add(img_arc)
                         # Include co-located pre-annotated JSON sidecar in the same directory as the image
                         sidecar_json = cache_path.with_suffix(".json")
                         if not sidecar_json.is_file() and dataset:
@@ -552,7 +617,7 @@ def download_assignment_bundle(
                                     sidecar_json = ds_sidecar
                                     break
                         if sidecar_json.is_file():
-                            json_arc = str(Path(relative_path).with_suffix(".json"))
+                            json_arc = str(Path(img_arc).with_suffix(".json"))
                             if json_arc not in added_names:
                                 zf.write(sidecar_json, arcname=json_arc)
                                 added_names.add(json_arc)

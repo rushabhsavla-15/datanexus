@@ -263,7 +263,7 @@ export function NasFileExplorer({
         )}
 
         {/* Folder items grid / list */}
-        <div className="min-h-[160px] max-h-[300px] overflow-y-auto border rounded-md divide-y bg-background">
+        <div className="min-h-28 max-h-[min(42dvh,19rem)] overflow-y-auto border rounded-md divide-y bg-background">
           {parentPath !== null && (
             <div
               onClick={handleNavigateUp}
@@ -296,10 +296,10 @@ export function NasFileExplorer({
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <FolderIcon className="size-4 text-primary-text shrink-0" />
-                  <span className="font-medium truncate">{name}</span>
+                  <span className="font-medium truncate" title={name}>{name}</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity">
+                  <span className="hidden text-[10px] text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 sm:inline">
                     Click to open
                   </span>
                   <ChevronRightIcon className="size-3.5 text-muted-foreground/50 group-hover:text-foreground" />
@@ -311,7 +311,7 @@ export function NasFileExplorer({
 
         {/* Current Path & Selection Bar */}
         {selectable && onSelectPath && (
-          <div className="flex items-center justify-between pt-2 border-t text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs">
             <div className="flex items-center gap-1.5 min-w-0 mr-2">
               <span className="text-muted-foreground shrink-0">Selected Path:</span>
               <code className="bg-muted px-1.5 py-0.5 rounded font-mono text-[11px] truncate">

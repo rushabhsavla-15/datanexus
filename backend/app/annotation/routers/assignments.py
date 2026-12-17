@@ -1,5 +1,6 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.annotation.database import get_db
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from app.annotation.models import (
     User,
     ActiveImageClaim,
     AuditEvent,
+    AnnotationSubmission,
     BackgroundDeclaration,
 )
 from app.annotation.schemas import (
@@ -61,7 +63,12 @@ def _enrich_assignments(db: Session, assignments: List[Assignment]) -> List[Assi
         sc = state_counts.get(a.id, {})
         accepted = sc.get("VERIFIED_COMPLETE", 0) + sc.get("COMPLETED", 0)
         rejected = sc.get("REJECTED", 0)
-        pending_rev = sc.get("SUBMITTED", 0) + sc.get("UPLOAD_PENDING", 0) + sc.get("BACKGROUND_DECLARED", 0)
+        pending_rev = (
+            sc.get("SUBMITTED", 0)
+            + sc.get("UPLOAD_PENDING", 0)
+            + sc.get("BACKGROUND_DECLARED", 0)
+            + sc.get("RE_SUBMITTED", 0)
+        )
         completed = accepted + pending_rev
         ds_label = ds_map.get(a.dataset_id, f"Dataset #{a.dataset_id}")
         out.append(
@@ -326,9 +333,20 @@ def approve_completion(
 
     assignment.status = "COMPLETED"
 
-    # Mark all items in the assignment as VERIFIED_COMPLETE (approved as a whole assignment)
-    db.query(AssignmentItem).filter(AssignmentItem.assignment_id == assignment.id).update(
+    # Mark all non-dumped items in the assignment as VERIFIED_COMPLETE (approved as a whole assignment)
+    db.query(AssignmentItem).filter(
+        AssignmentItem.assignment_id == assignment.id,
+        AssignmentItem.item_state != "DUMPED",
+    ).update(
         {AssignmentItem.item_state: "VERIFIED_COMPLETE", AssignmentItem.error: None},
+        synchronize_session=False,
+    )
+
+    db.query(AnnotationSubmission).filter(
+        AnnotationSubmission.assignment_id == assignment.id,
+        AnnotationSubmission.validation_state != "DUMPED",
+    ).update(
+        {AnnotationSubmission.validation_state: "APPROVED", AnnotationSubmission.error: None},
         synchronize_session=False,
     )
 
@@ -384,10 +402,15 @@ def approve_completion(
     }
 
 
+class DenyCompletionRequest(BaseModel):
+    reason: Optional[str] = None
+
+
 @router.post("/{assignment_id}/deny-completion")
 def deny_completion(
     assignment_id: int,
     reason: Optional[str] = None,
+    body: Optional[DenyCompletionRequest] = Body(default=None),
     current_user: User = Depends(require_role(["ADMIN", "MANAGER"])),
     db: Session = Depends(get_db),
 ):
@@ -395,7 +418,8 @@ def deny_completion(
     if not assignment:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignment not found")
 
-    rework_reason = reason.strip() if reason and reason.strip() else "Supervisor denied completion and requested rework."
+    raw_reason = (body.reason if body and body.reason else reason) or ""
+    rework_reason = raw_reason.strip() or "Supervisor rejected assignment and requested rework."
     assignment.status = "IN_PROGRESS"
 
     # Reject background declarations
@@ -407,14 +431,83 @@ def deny_completion(
         synchronize_session=False,
     )
 
-    # Return background/unverified items back to annotating
-    db.query(AssignmentItem).filter(
-        AssignmentItem.assignment_id == assignment.id,
-        AssignmentItem.item_state.in_(["BACKGROUND_DECLARED", "BACKGROUND_REVIEW"]),
-    ).update(
-        {AssignmentItem.item_state: "ANNOTATING", AssignmentItem.error: f"Master rework: {rework_reason}"},
-        synchronize_session=False,
+    # Move pending-review items into REJECTED state (they stay in Rejected section until admin clicks Send Back to Annotator)
+    pending_states = [
+        "SUBMITTED",
+        "UPLOAD_PENDING",
+        "RE_SUBMITTED",
+        "BACKGROUND_DECLARED",
+        "BACKGROUND_REVIEW",
+        "FAILED",
+    ]
+    target_items = (
+        db.query(AssignmentItem)
+        .filter(
+            AssignmentItem.assignment_id == assignment.id,
+            AssignmentItem.item_state.in_(pending_states),
+        )
+        .all()
     )
+    if not target_items:
+        target_items = (
+            db.query(AssignmentItem)
+            .filter(
+                AssignmentItem.assignment_id == assignment.id,
+                AssignmentItem.item_state.notin_(["DUMPED", "VERIFIED_COMPLETE", "COMPLETED"]),
+            )
+            .all()
+        )
+    if not target_items:
+        target_items = (
+            db.query(AssignmentItem)
+            .filter(
+                AssignmentItem.assignment_id == assignment.id,
+                AssignmentItem.item_state != "DUMPED",
+            )
+            .all()
+        )
+
+    rejected_file_ids = []
+    for itm in target_items:
+        itm.item_state = "REJECTED"
+        itm.error = rework_reason
+        rejected_file_ids.append(itm.file_id)
+
+    if rejected_file_ids:
+        # Mark latest submissions for these files as REJECTED
+        subs = (
+            db.query(AnnotationSubmission)
+            .filter(
+                AnnotationSubmission.assignment_id == assignment.id,
+                AnnotationSubmission.file_id.in_(rejected_file_ids),
+            )
+            .order_by(AnnotationSubmission.id.desc())
+            .all()
+        )
+        seen_fids: set[int] = set()
+        for sub in subs:
+            if sub.file_id not in seen_fids:
+                seen_fids.add(sub.file_id)
+                sub.validation_state = "REJECTED"
+                sub.error = rework_reason
+
+        # Ensure ActiveImageClaim exists so files remain claimed until reworked or released
+        existing_claims = {
+            fid
+            for (fid,) in db.query(ActiveImageClaim.file_id)
+            .filter(ActiveImageClaim.file_id.in_(rejected_file_ids))
+            .all()
+        }
+        for fid in rejected_file_ids:
+            if fid not in existing_claims:
+                db.add(
+                    ActiveImageClaim(
+                        file_id=fid,
+                        assignment_id=assignment.id,
+                        annotator_id=assignment.annotator_id,
+                        claim_generation=assignment.lease_generation or 1,
+                    )
+                )
 
     db.add(
         AuditEvent(
@@ -422,14 +515,15 @@ def deny_completion(
             action="ASSIGNMENT_COMPLETION_DENIED",
             resource_type="ASSIGNMENT",
             resource_id=assignment.id,
-            details=f"Master {current_user.username} denied completion of assignment #{assignment.id}: {rework_reason}",
+            details=f"Master {current_user.username} rejected {len(target_items)} image(s) in assignment #{assignment.id}: {rework_reason}",
         )
     )
     db.commit()
     db.refresh(assignment)
     return {
-        "message": f"Assignment #{assignment_id} completion denied. Returned to In Progress for annotator rework.",
+        "message": f"Assignment #{assignment_id}: {len(target_items)} image(s) moved to Rejected section.",
         "status": assignment.status,
+        "rejected_count": len(target_items),
         "reason": rework_reason,
     }
 

@@ -13,12 +13,12 @@ interface AssetFilterBarProps {
 
 export function AssetFilterBar({ status, onStatusChange, sourceType, onSourceTypeChange }: AssetFilterBarProps) {
   return (
-    <div className="flex gap-3">
+    <div className="grid min-w-0 flex-1 grid-cols-2 gap-2 sm:flex sm:flex-none sm:gap-3">
       <Select
         value={status ?? ALL}
         onValueChange={(v) => onStatusChange(v === ALL ? undefined : (v as AssetStatus))}
       >
-        <SelectTrigger className="w-48">
+        <SelectTrigger className="w-full sm:w-40 lg:w-48">
           <SelectValue placeholder="All statuses" />
         </SelectTrigger>
         <SelectContent>
@@ -35,7 +35,7 @@ export function AssetFilterBar({ status, onStatusChange, sourceType, onSourceTyp
         value={sourceType ?? ALL}
         onValueChange={(v) => onSourceTypeChange(v === ALL ? undefined : (v as SourceType))}
       >
-        <SelectTrigger className="w-48">
+        <SelectTrigger className="w-full sm:w-40 lg:w-48">
           <SelectValue placeholder="All sources" />
         </SelectTrigger>
         <SelectContent>

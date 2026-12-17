@@ -31,7 +31,7 @@ export function SettingsPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         <Tabs defaultValue="nas" className="w-full">
           <TabsList className="mb-4">
             <TabsTrigger value="nas" className="flex items-center gap-2">

@@ -2,11 +2,24 @@ import * as React from 'react'
 
 import { cn } from '@/lib/utils'
 
+function TableScroll({ className, ...props }: React.ComponentProps<'div'>) {
+  return (
+    <div
+      data-table-scroll
+      role="region"
+      aria-label="Scrollable table"
+      tabIndex={0}
+      className={cn('relative w-full min-w-0 max-w-full overflow-x-auto overscroll-x-contain focus-visible:outline-2 focus-visible:outline-offset-[-2px]', className)}
+      {...props}
+    />
+  )
+}
+
 function Table({ className, ...props }: React.ComponentProps<'table'>) {
   return (
-    <div className="relative w-full overflow-x-auto">
+    <TableScroll>
       <table className={cn('w-full caption-bottom text-sm', className)} {...props} />
-    </div>
+    </TableScroll>
   )
 }
 
@@ -43,4 +56,4 @@ function TableCell({ className, ...props }: React.ComponentProps<'td'>) {
   return <td className={cn('p-2 align-middle text-txt-subtle whitespace-nowrap', className)} {...props} />
 }
 
-export { Table, TableHeader, TableBody, TableRow, TableHead, TableCell }
+export { TableScroll, Table, TableHeader, TableBody, TableRow, TableHead, TableCell }

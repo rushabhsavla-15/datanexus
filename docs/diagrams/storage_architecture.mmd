@@ -1,0 +1,22 @@
+flowchart LR
+    State[(PostgreSQL paths and states)]
+    Cache[(Redis coordination)]
+    Source[(NAS source media)]
+    NAS[(NAS project assets and versions)]
+    Stage["Server staging volume"]
+    Dataset["Server data volume"]
+    Work["Server work volume and controller cache"]
+    Client["Workstation current, state and backups"]
+    Ingest["Ingest and NAS writer"]
+    Sync["API and sync worker"]
+    Source --> Ingest --> Stage
+    Stage -->|Verified transfer| NAS
+    Stage -->|Local-backed workflow| Dataset
+    Ingest --> State
+    Ingest <--> Cache
+    NAS --> Sync
+    Dataset --> Sync
+    Sync <--> Work
+    Sync <--> State
+    Sync -->|Download media| Client
+    Client -->|Submit JSON| Sync

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 
 from app.curation.db.models.asset import Asset
+from app.curation.domain.nas_video_sequence import nas_media_order
 from app.curation.domain.enums import ASSET_ACCEPTED_STATUSES, AssetStatus, SourceType
 
 
@@ -113,7 +114,7 @@ class AssetRepository:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Asset]:
-        stmt = select(Asset).order_by(Asset.discovered_at.desc()).limit(limit).offset(offset)
+        stmt = select(Asset).order_by(*nas_media_order(), Asset.discovered_at.desc(), Asset.id).limit(limit).offset(offset)
         for condition in self._filters(job_id, status, source_type, search):
             stmt = stmt.where(condition)
         return list(self.db.execute(stmt).scalars().all())

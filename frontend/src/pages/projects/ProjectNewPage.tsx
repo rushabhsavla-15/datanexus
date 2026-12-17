@@ -63,22 +63,6 @@ const TASK_OPTIONS = [
     badge: 'Class Tags',
     icon: '🏷️',
   },
-  {
-    id: 'OCR',
-    name: 'OCR & Text Recognition',
-    outputContract: 'Text & Oriented Text Regions',
-    desc: 'Oriented text polygon boxes with corresponding transcribed string values.',
-    badge: 'Text Regions',
-    icon: '📝',
-  },
-  {
-    id: 'KEYPOINT',
-    name: 'Keypoint & Pose Estimation',
-    outputContract: 'Keypoint Coordinates (x, y, v)',
-    desc: 'Anatomical landmarks, joint coordinates, and geometric keypoints.',
-    badge: 'Landmarks',
-    icon: '🦴',
-  },
 ]
 
 // Annotation class palette persisted to label_taxonomy[].color and rendered in annotation tools (not UI theme)
@@ -387,7 +371,7 @@ export function ProjectNewPage() {
         }
       />
 
-      <div className="max-w-4xl mx-auto p-6 space-y-6">
+      <div className="mx-auto w-full max-w-4xl space-y-6 page-gutter">
         {/* Wizard Steps Indicator */}
         <div className="bg-card border rounded-xl p-4 shadow-sm">
           <div className="flex items-center justify-between">

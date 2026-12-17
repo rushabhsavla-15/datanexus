@@ -1,0 +1,19 @@
+flowchart TD
+    A["API registers job"] --> B[(Redis broker)]
+    C["Celery Beat"] --> B
+    B --> D["Discovery worker"]
+    D --> E["Download and candidate admission"]
+    E --> F["GPU relevance and draft inference"]
+    F --> G["Candidate window and batch processing"]
+    G --> H["NAS offload or local persistence"]
+    H --> I["Orchestration and handoff"]
+    E -->|Checkpoint| P[(PostgreSQL state)]
+    I --> P
+    I --> J["Catalog and assignment sync jobs"]
+    J --> K["Standalone sync worker"]
+    K --> P
+    C -->|Scheduled watchdog| L["Reconcile stalled state"]
+    L --> P
+    L --> B
+    B --> M["Reporting worker"]
+    M --> P

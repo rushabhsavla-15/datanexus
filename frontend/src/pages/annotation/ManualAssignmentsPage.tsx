@@ -22,6 +22,7 @@ import {
   PauseIcon,
   PlayIcon,
   BanIcon,
+  AlertTriangleIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -141,6 +142,17 @@ export function ManualAssignmentsPage() {
   const [selectedAnnotatorId, setSelectedAnnotatorId] = useState<string>('')
   const [requestedCount, setRequestedCount] = useState<string>('50')
   const [submittingAssign, setSubmittingAssign] = useState(false)
+  const [unannotatedWarning, setUnannotatedWarning] = useState<{
+    missingCount: number
+    totalCount: number
+    payload: {
+      dataset_id: number
+      annotator_id: number
+      requested_count: number
+      directory_scope: string
+      scope_type: 'RECURSIVE' | 'DIRECT'
+    }
+  } | null>(null)
 
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -284,6 +296,28 @@ export function ManualAssignmentsPage() {
       .finally(() => setLoadingEligible(false))
   }, [assignProject, assignScope, assignScopeType])
 
+  const executeCreateAssignment = async (payload: {
+    dataset_id: number
+    annotator_id: number
+    requested_count: number
+    directory_scope: string
+    scope_type: 'RECURSIVE' | 'DIRECT'
+  }) => {
+    setSubmittingAssign(true)
+    try {
+      await createAssignment(payload)
+      toast.success('Annotation task assigned successfully')
+      setUnannotatedWarning(null)
+      setAssignProject(null)
+      setExpandedIds((prev) => ({ ...prev, [payload.dataset_id]: true }))
+      await loadData(true)
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Failed to assign task')
+    } finally {
+      setSubmittingAssign(false)
+    }
+  }
+
   const handleAssignSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!assignProject) return
@@ -301,24 +335,33 @@ export function ManualAssignmentsPage() {
       return
     }
 
+    const scope = assignScope === '__ALL__' ? '' : assignScope
+    const payload = {
+      dataset_id: assignProject.id,
+      annotator_id: Number(selectedAnnotatorId),
+      requested_count: countNum,
+      directory_scope: scope,
+      scope_type: assignScopeType,
+    }
+
     setSubmittingAssign(true)
     try {
-      await createAssignment({
-        dataset_id: assignProject.id,
-        annotator_id: Number(selectedAnnotatorId),
-        requested_count: countNum,
-        directory_scope: assignScope === '__ALL__' ? '' : assignScope,
-        scope_type: assignScopeType,
-      })
-      toast.success('Annotation task assigned successfully')
-      setAssignProject(null)
-      setExpandedIds((prev) => ({ ...prev, [assignProject.id]: true }))
-      await loadData(true)
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to assign task')
-    } finally {
-      setSubmittingAssign(false)
+      const check = await getDatasetEligibleCount(assignProject.id, scope, assignScopeType, countNum)
+      const missingCount = check.selected_unannotated_count ?? 0
+      if (missingCount > 0) {
+        setUnannotatedWarning({
+          missingCount,
+          totalCount: Math.min(countNum, check.eligible_count),
+          payload,
+        })
+        setSubmittingAssign(false)
+        return
+      }
+    } catch {
+      // Fallback to direct creation if pre-check fails
     }
+
+    await executeCreateAssignment(payload)
   }
 
   const handleRescan = async (projectId: number) => {
@@ -367,7 +410,7 @@ export function ManualAssignmentsPage() {
     }
     try {
       await denyAssignmentCompletion(assignmentId, reason.trim())
-      toast.success(`Assignment #${assignmentId} returned to annotator for rework`)
+      toast.success(`Assignment #${assignmentId} rejected — images moved to Rejected section`)
       await loadData(true)
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : 'Failed to deny completion')
@@ -436,7 +479,7 @@ export function ManualAssignmentsPage() {
         }
       />
 
-      <div className="mx-auto flex max-w-7xl flex-col gap-5 p-6">
+      <div className="mx-auto flex w-full flex-col gap-5 page-gutter">
         <div>
           <h2 className="text-xl font-bold tracking-tight">Manual Annotation Assignments</h2>
           <p className="text-sm text-muted-foreground">
@@ -1166,6 +1209,44 @@ export function ManualAssignmentsPage() {
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Missing Annotations Warning Dialog */}
+      <Dialog open={Boolean(unannotatedWarning)} onOpenChange={(open) => !open && setUnannotatedWarning(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-amber-600">
+              <AlertTriangleIcon className="size-5 shrink-0" />
+              Missing Annotations Warning
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2 text-sm text-muted-foreground">
+            <p>
+              <strong className="text-foreground">{unannotatedWarning?.missingCount}</strong> out of{' '}
+              <strong className="text-foreground">{unannotatedWarning?.totalCount}</strong> image(s) in this
+              assignment do not have annotation (<code className="text-xs">.json</code>) files.
+            </p>
+            <p>Will you still like to continue and send the assignment?</p>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={submittingAssign}
+              onClick={() => setUnannotatedWarning(null)}
+            >
+              No
+            </Button>
+            <Button
+              type="button"
+              disabled={submittingAssign}
+              onClick={() => unannotatedWarning && executeCreateAssignment(unannotatedWarning.payload)}
+            >
+              {submittingAssign && <Loader2Icon className="mr-1.5 size-4 animate-spin" />}
+              Yes, Continue &amp; Send
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

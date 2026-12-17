@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.auth.models import User
+from app.core.exceptions import StorageError
 from app.core.permissions import require_role
 from app.project.schemas import (
     DashboardGlobalMetricsResponse,
@@ -191,6 +192,8 @@ def get_project_images(
     page_size: int = Query(24, ge=1, le=100),
     status_filter: Optional[str] = Query(None, alias="status"),
     source_type: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    pool_only: bool = Query(False),
     current_user: User = Depends(require_role(["SUPER_ADMIN", "ADMIN", "DATA_ENGINEER", "REVIEWER", "ANNOTATOR"])),
     db: Session = Depends(get_db),
 ):
@@ -199,7 +202,8 @@ def get_project_images(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     return ProjectService.list_project_images(
-        db, project_id, page=page, page_size=page_size, status_filter=status_filter, source_type=source_type
+        db, project_id, page=page, page_size=page_size, status_filter=status_filter, source_type=source_type,
+        search=search, pool_only=pool_only
     )
 
 
@@ -451,6 +455,8 @@ def create_project_version(
         return ProjectService.create_project_version(db, project_id, req)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except StorageError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.post("/{project_id}/export")

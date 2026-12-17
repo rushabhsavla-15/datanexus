@@ -20,6 +20,7 @@ nas_sftp_max_concurrency cap (see base.limited_concurrency)."""
 import inspect
 import json
 import logging
+import re
 import tempfile
 import time
 import uuid
@@ -28,7 +29,7 @@ from pathlib import Path
 
 from sqlalchemy import or_, select, update
 
-from app.curation.connectors.nas.base import NasClient, NasConnectionError, join_relpath, open_client
+from app.curation.connectors.nas.base import NasClient, NasConnectionError, RemoteFile, join_relpath, open_client
 from app.core.config import get_settings
 from app.core.exceptions import ConnectorError, FatalConnectorError, TransientConnectorError
 from app.core.redis_client import get_redis
@@ -38,7 +39,8 @@ from app.curation.db.models.job import Job
 from app.curation.db.repositories.asset_repository import AssetRepository
 from app.curation.db.repositories.job_repository import JobRepository
 from app.db.session import session_scope
-from app.curation.domain.enums import AssetStatus
+from app.curation.domain.enums import AssetStatus, SourceType
+from app.curation.domain.nas_video_sequence import catalog_asset_id, nas_media_filename, nas_media_order
 from app.curation.services.nas_config_service import get_active_storage_params, is_storage_active
 from app.curation.storage import asset_files
 from app.curation.tasks.celery_app import celery_app
@@ -342,6 +344,8 @@ def _offload(
         )
         if ann_local and ann_local.suffix.lower() == ".xml":
             ann_local = None
+        image_filename = nas_media_filename(asset, image_local.name)
+        annotation_filename = nas_media_filename(asset, ann_local.name) if ann_local else None
         job_folder = _job_folder_for_asset(db, asset.job_id, cache=job_folder_cache)
 
         custom_storage = (storage_path_cache or {}).get(asset.job_id)
@@ -362,8 +366,15 @@ def _offload(
         logger.warning(f"NAS offload of asset {asset_uuid} skipped: local file {image_local} is gone")
         return "local_missing"
     target_base = custom_storage.strip().strip("/") if custom_storage and custom_storage.strip() else params.storage_path
-    image_rel = _remote_rel_for(target_base, image_local, job_folder)
-    ann_rel = _remote_rel_for(target_base, ann_local, job_folder) if ann_local and ann_local.exists() else None
+    image_rel = str(Path(_remote_rel_for(target_base, image_local, job_folder)).with_name(
+        image_filename
+    ))
+    ann_rel = (
+        str(Path(_remote_rel_for(target_base, ann_local, job_folder)).with_name(
+            annotation_filename
+        ))
+        if ann_local and annotation_filename and ann_local.exists() else None
+    )
 
     attempted: list[str] = []
 
@@ -763,17 +774,104 @@ def _ensure_dir(client: NasClient, rel_dir: str) -> None:
 
 
 def _rmdir_quiet(client: NasClient, rel_dir: str) -> None:
+    # WebDAV implements directory removal as a recursive DELETE.
+    if client.params.protocol == "webdav":
+        return
     try:
-        if hasattr(client, "_sftp"):
-            client._sftp.rmdir(client._abs(rel_dir))
-        elif hasattr(client, "_client") and hasattr(client._client, "_sftp"):
-            client._client._sftp.rmdir(client._client._abs(rel_dir))
-        elif hasattr(client, "_abs"):
-            p = client._abs(rel_dir)
-            if hasattr(p, "rmdir"):
-                p.rmdir()
-    except Exception:
+        client.rmdir(rel_dir)
+    except (ConnectorError, OSError):
         pass
+
+
+def _consolidate_staged_files(
+    client: NasClient,
+    remote_dir: str,
+    job_id: uuid.UUID,
+    *,
+    shared_dir: bool,
+    accepted_ids: set[str],
+    accepted_filenames: set[str],
+    prune_ids: set[str],
+    prune_filenames: set[str],
+    owned_paths: set[str],
+) -> tuple[int, int, int]:
+    """Move this job's staged assets and remove only emptied staging directories."""
+    images_dir = join_relpath(remote_dir, "images")
+    annotations_dir = join_relpath(remote_dir, "annotations")
+    source_dirs = set() if shared_dir else {source.value for source in SourceType}
+    staging_dirs = [
+        join_relpath(remote_dir, entry.name)
+        for entry in client.list_dir(remote_dir)
+        if entry.is_dir and (
+            re.fullmatch(r"(?:batch|window)_[0-9]+", entry.name) or entry.name in source_dirs
+        )
+    ]
+    moved_images = moved_annotations = deleted_manifests = 0
+    for staging_dir in staging_dirs:
+        subdirs = {staging_dir}
+        for entry in list(client.walk(staging_dir)):
+            path = Path(entry.path)
+            filename = path.name
+            try:
+                if filename == "manifest.json":
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        local_manifest = Path(tmp_dir) / filename
+                        client.download(entry.path, local_manifest)
+                        manifest = json.loads(local_manifest.read_bytes())
+                    if not isinstance(manifest, dict) or manifest.get("job_id") != str(job_id):
+                        continue
+                    client.delete(entry.path)
+                    deleted_manifests += 1
+                else:
+                    if shared_dir and entry.path not in owned_paths:
+                        continue
+                    stem = str(catalog_asset_id(filename) or path.stem)
+                    if stem in accepted_ids or filename in accepted_filenames:
+                        if "/images/" in entry.path or path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                            client._rename(entry.path, join_relpath(images_dir, filename))
+                            moved_images += 1
+                        elif "/annotations/" in entry.path or path.suffix.lower() in {".json", ".xml", ".txt"}:
+                            _ensure_dir(client, annotations_dir)
+                            client._rename(entry.path, join_relpath(annotations_dir, filename))
+                            moved_annotations += 1
+                        else:
+                            continue
+                    elif stem in prune_ids or filename in prune_filenames:
+                        client.delete(entry.path)
+                    else:
+                        continue
+                subdirs.update(
+                    parent.as_posix() for parent in path.parents if parent.is_relative_to(staging_dir)
+                )
+            except (ConnectorError, OSError, ValueError) as exc:
+                logger.warning("[CONSOLIDATE] Could not process staged file %s: %s", entry.path, exc)
+        for subdir in sorted(subdirs, key=lambda path: path.count("/"), reverse=True):
+            _rmdir_quiet(client, subdir)
+    return moved_images, moved_annotations, deleted_manifests
+
+
+def _collect_run_files(
+    client: NasClient,
+    remote_dir: str,
+    asset_order: dict[uuid.UUID, int],
+    filename_order: dict[str, int],
+) -> tuple[list[RemoteFile], list[RemoteFile]]:
+    """List this run's images and matching sidecars in source order."""
+    images = []
+    for entry in client.walk(join_relpath(remote_dir, "images")):
+        filename = Path(entry.path).name
+        asset_id = catalog_asset_id(filename)
+        position = asset_order.get(asset_id) if asset_id is not None else filename_order.get(filename)
+        if position is not None:
+            images.append((position, entry))
+    images.sort(key=lambda item: (item[0], item[1].path))
+    positions = {Path(entry.path).stem: position for position, entry in images}
+    annotations_dir = join_relpath(remote_dir, "annotations")
+    annotations = sorted(
+        (entry for entry in client.walk(annotations_dir) if Path(entry.path).stem in positions),
+        key=lambda entry: (positions[Path(entry.path).stem], entry.path),
+    ) if client.exists(annotations_dir) else []
+    return [entry for _, entry in images], annotations
 
 
 @celery_app.task(name="app.tasks.nas_tasks.consolidate_job_dataset_on_nas", bind=True)
@@ -895,11 +993,6 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
     images_dir = f"{remote_job_dir}/images"
     annotations_dir = f"{remote_job_dir}/annotations"
 
-    moved_images = 0
-    moved_annotations = 0
-    deleted_manifests = 0
-    subdirs_to_clean = set()
-
     with session_scope() as db:
         curr_job = JobRepository(db).get(job_uuid)
         job_target = curr_job.target_count if curr_job else None
@@ -914,9 +1007,14 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                         AssetStatus.READY_FOR_UPLOAD,
                         AssetStatus.UPLOADING,
                     ]),
-                )
+                ).order_by(*nas_media_order(), Asset.discovered_at, Asset.id)
             ).scalars().all()
         )
+        asset_order = {asset.id: index for index, asset in enumerate(accepted_assets)}
+        filename_order = {
+            Path(asset.nas_path).name: asset_order[asset.id]
+            for asset in accepted_assets if asset.nas_path
+        }
         accepted_ids = {str(a.id) for a in accepted_assets}
         accepted_filenames = {f"{a.id}.jpg" for a in accepted_assets}
         for a in accepted_assets:
@@ -926,7 +1024,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
         # Only prune files that explicitly belong to THIS job and were rejected/duplicate/surplus;
         # never delete existing files from other jobs, manual uploads, or earlier runs.
         this_job_unaccepted = db.execute(
-            select(Asset.id, Asset.nas_path).where(
+            select(Asset.id, Asset.nas_path, Asset.annotation_nas_path).where(
                 Asset.job_id == job_uuid,
                 Asset.status.notin_([
                     AssetStatus.COMPLETED,
@@ -937,11 +1035,19 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                 ]),
             )
         ).all()
-        prune_ids = {str(a_id) for a_id, _ in this_job_unaccepted}
-        prune_filenames = {f"{a_id}.jpg" for a_id, _ in this_job_unaccepted}
-        for _, a_nas in this_job_unaccepted:
-            if a_nas:
-                prune_filenames.add(Path(a_nas).name)
+        prune_ids = {str(asset_id) for asset_id, _, _ in this_job_unaccepted}
+        prune_filenames = {f"{asset_id}.jpg" for asset_id, _, _ in this_job_unaccepted}
+        job_asset_paths = [(asset.nas_path, asset.annotation_nas_path) for asset in accepted_assets]
+        for _, nas_path, annotation_path in this_job_unaccepted:
+            if nas_path:
+                prune_filenames.add(Path(nas_path).name)
+            job_asset_paths.append((nas_path, annotation_path))
+        owned_paths = {
+            asset_files.remote_rel(path)
+            for paths in job_asset_paths
+            for path in paths
+            if asset_files.is_remote(path)
+        }
 
     try:
         with open_client(params) as client:
@@ -951,96 +1057,22 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                 annotations_dir = f"{remote_job_dir}/annotations"
             _ensure_dir(client, images_dir)
     
-            all_entries = list(client.walk(remote_job_dir))
-    
-            for entry in all_entries:
-                path = entry.path
-                parts = path.split("/")
-                filename = parts[-1]
-                stem = Path(filename).stem
-    
-                # Skip top-level manifest or already consolidated files
-                if path == f"{remote_job_dir}/manifest.json":
-                    continue
-                if path.startswith(f"{images_dir}/") or path.startswith(f"{annotations_dir}/"):
-                    continue
-    
-                # Remove intermediate batch or window manifest files
-                if filename == "manifest.json":
-                    try:
-                        client.delete(path)
-                        deleted_manifests += 1
-                    except Exception as e:
-                        logger.warning(f"[CONSOLIDATE] Could not delete batch manifest {path}: {e}")
-                    continue
-    
-                # Filter out non-accepted/duplicate image files: delete them instead of moving
-                if "/images/" in path or any(filename.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]):
-                    if stem not in accepted_ids and filename not in accepted_filenames:
-                        try:
-                            client.delete(path)
-                            logger.info(f"[CONSOLIDATE] Discarded duplicate/rejected intermediate image: {path}")
-                        except Exception as e:
-                            logger.debug(f"[CONSOLIDATE] Could not delete duplicate intermediate image {path}: {e}")
-                        continue
-
-                    target_rel = f"{images_dir}/{filename}"
-                    if target_rel != path:
-                        try:
-                            client._rename(path, target_rel)
-                            moved_images += 1
-                        except Exception as e:
-                            logger.warning(f"[CONSOLIDATE] Failed to move image {path} -> {target_rel}: {e}")
-    
-                # Move annotation files into unified annotations/ directory
-                elif "/annotations/" in path or any(filename.lower().endswith(ext) for ext in [".json", ".xml", ".txt"]):
-                    if stem not in accepted_ids and filename not in accepted_filenames:
-                        try:
-                            client.delete(path)
-                        except Exception:
-                            pass
-                        continue
-
-                    _ensure_dir(client, annotations_dir)
-                    target_rel = f"{annotations_dir}/{filename}"
-                    if target_rel != path:
-                        try:
-                            client._rename(path, target_rel)
-                            moved_annotations += 1
-                        except Exception as e:
-                            logger.warning(f"[CONSOLIDATE] Failed to move annotation {path} -> {target_rel}: {e}")
-    
-            # Recursively remove all intermediate staging directories (e.g. batch_*, window_*)
-            try:
-                top_entries = client.list_dir(remote_job_dir)
-                for top_entry in top_entries:
-                    if not top_entry.is_dir:
-                        continue
-                    # Preserve the consolidated images and dump directories
-                    if top_entry.name in ("images", "dump"):
-                        continue
-                    # If annotations directory exists but has no annotations, purge it
-                    if top_entry.name == "annotations":
-                        ann_files = list(client.walk(annotations_dir))
-                        if not ann_files:
-                            try:
-                                client.rmtree(annotations_dir)
-                            except Exception as e:
-                                logger.warning(f"[CONSOLIDATE] Could not remove empty annotations dir: {e}")
-                        continue
-                    # Remove any intermediate batch or window directory
-                    staging_subdir = f"{remote_job_dir}/{top_entry.name}"
-                    try:
-                        client.rmtree(staging_subdir)
-                    except Exception as e:
-                        logger.warning(f"[CONSOLIDATE] Could not rmtree staging subdir {staging_subdir}: {e}")
-            except Exception as e:
-                logger.warning(f"[CONSOLIDATE] Error while purging staging subdirs: {e}")
+            moved_images, moved_annotations, deleted_manifests = _consolidate_staged_files(
+                client,
+                remote_job_dir,
+                job_uuid,
+                shared_dir=remote_job_dir == storage_path,
+                accepted_ids=accepted_ids,
+                accepted_filenames=accepted_filenames,
+                prune_ids=prune_ids,
+                prune_filenames=prune_filenames,
+                owned_paths=owned_paths,
+            )
 
             # Prune only files belonging to THIS job that were rejected/duplicate/surplus
             for entry in list(client.walk(images_dir)):
                 fn = Path(entry.path).name
-                stem = Path(entry.path).stem
+                stem = str(catalog_asset_id(fn) or Path(entry.path).stem)
                 if (stem in prune_ids or fn in prune_filenames) and stem not in accepted_ids:
                     try:
                         client.delete(entry.path)
@@ -1051,7 +1083,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
             if client.exists(annotations_dir):
                 for entry in list(client.walk(annotations_dir)):
                     fn = Path(entry.path).name
-                    stem = Path(entry.path).stem
+                    stem = str(catalog_asset_id(fn) or Path(entry.path).stem)
                     if (stem in prune_ids or fn in prune_filenames) and stem not in accepted_ids:
                         try:
                             client.delete(entry.path)
@@ -1059,8 +1091,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                             pass
     
             # Re-walk final images and annotations
-            final_images = list(client.walk(images_dir))
-            final_annots = list(client.walk(annotations_dir)) if client.exists(annotations_dir) else []
+            final_images, final_annots = _collect_run_files(client, remote_job_dir, asset_order, filename_order)
 
             # If NAS final image count exceeds target_count, prune surplus images safely from NAS
             with session_scope() as db:
@@ -1095,7 +1126,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
 
                     for entry in list(client.walk(images_dir)):
                         fn = Path(entry.path).name
-                        stem = Path(entry.path).stem
+                        stem = str(catalog_asset_id(fn) or Path(entry.path).stem)
                         if fn in surplus_filename_set or stem in surplus_id_set:
                             asset_obj = next((a for a in surplus_db if str(a.id) == stem or (a.nas_path and Path(a.nas_path).name == fn)), None)
                             shared = False
@@ -1109,6 +1140,9 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
 
                     for a in surplus_db:
                         a.status = AssetStatus.SURPLUS
+                        asset_order.pop(a.id, None)
+                        if a.nas_path:
+                            filename_order.pop(Path(a.nas_path).name, None)
                         md = dict(a.asset_metadata or {})
                         md["trimmed_as_surplus"] = True
                         md["surplus_trimmed_at"] = datetime.now(timezone.utc).isoformat()
@@ -1116,8 +1150,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                     db.commit()
 
                 # Re-walk final images after surplus pruning
-                final_images = list(client.walk(images_dir))
-                final_annots = list(client.walk(annotations_dir)) if client.exists(annotations_dir) else []
+                final_images, final_annots = _collect_run_files(client, remote_job_dir, asset_order, filename_order)
     
             # Write master manifest
             structure_dict = {
@@ -1140,7 +1173,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                         "rel_path": f"images/{Path(e.path).name}",
                         "size": e.size,
                     }
-                    for e in sorted(final_images, key=lambda x: x.path)
+                    for e in final_images
                 ],
                 "annotations": [
                     {
@@ -1148,7 +1181,7 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                         "rel_path": f"annotations/{Path(e.path).name}",
                         "size": e.size,
                     }
-                    for e in sorted(final_annots, key=lambda x: x.path)
+                    for e in final_annots
                 ],
             }
     
@@ -1163,6 +1196,12 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
     
             # Update PostgreSQL Asset records
             with session_scope() as db:
+                job_obj = db.get(Job, job_uuid)
+                job_target = (
+                    int(job_obj.target_count)
+                    if job_obj and job_obj.target_count and int(job_obj.target_count) > 0
+                    else None
+                )
                 stmt = select(Asset).where(
                     Asset.job_id == job_uuid,
                     Asset.status.in_([
@@ -1173,79 +1212,104 @@ def consolidate_job_dataset_on_nas(self_or_job_id, job_id: str | None = None) ->
                         AssetStatus.UPLOADING,
                     ]),
                 )
+                all_assets = list(db.execute(stmt).scalars().all())
                 updated_assets = 0
                 failed_assets = 0
                 image_names_set = {Path(e.path).name for e in final_images}
                 annot_names_set = {Path(e.path).name for e in final_annots}
                 recovered_any = False
-    
-                for asset in db.execute(stmt).scalars():
-                    asset_fn = f"{asset.id}.jpg"
-                    if asset.nas_path:
-                        curr_fn = Path(asset.nas_path).name
+
+                def _resolve_nas_fn(asset_obj: Asset) -> str:
+                    fn = nas_media_filename(asset_obj, f"{asset_obj.id}.jpg")
+                    if asset_obj.nas_path:
+                        curr_fn = Path(asset_obj.nas_path).name
                         if curr_fn in image_names_set:
-                            asset_fn = curr_fn
-                    if asset_fn in image_names_set:
-                        asset.nas_path = asset_files.make_remote_path(f"{images_dir}/{asset_fn}")
-                        stem = Path(asset_fn).stem
-                        found_annot = None
-                        for ext in (".json", ".xml", ".txt"):
-                            if f"{stem}{ext}" in annot_names_set:
-                                found_annot = f"{stem}{ext}"
-                                break
-                        if found_annot:
-                            asset.annotation_nas_path = asset_files.make_remote_path(f"{annotations_dir}/{found_annot}")
-                        asset.status = AssetStatus.COMPLETED
-                        updated_assets += 1
+                            return curr_fn
+                        if f"{asset_obj.id}.jpg" in image_names_set:
+                            return f"{asset_obj.id}.jpg"
+                    return fn
+
+                on_nas_assets = []
+                local_stragglers = []
+                for asset in all_assets:
+                    fn = _resolve_nas_fn(asset)
+                    if fn in image_names_set:
+                        on_nas_assets.append((asset, fn))
                     else:
-                        # Last-resort fallback: check if local image exists and upload it right now
-                        local_uploaded = False
-                        if asset.nas_path and not asset_files.is_remote(asset.nas_path):
-                            p = Path(asset.nas_path)
-                            if p.is_file():
-                                try:
-                                    client.upload(p, f"{images_dir}/{asset_fn}")
-                                    asset.nas_path = asset_files.make_remote_path(f"{images_dir}/{asset_fn}")
-                                    if asset.annotation_nas_path and not asset_files.is_remote(asset.annotation_nas_path):
-                                        ann_p = Path(asset.annotation_nas_path)
-                                        if ann_p.is_file():
-                                            ann_fn = f"{Path(asset_fn).stem}{ann_p.suffix}"
-                                            client.upload(ann_p, f"{annotations_dir}/{ann_fn}")
-                                            asset.annotation_nas_path = asset_files.make_remote_path(f"{annotations_dir}/{ann_fn}")
-                                    asset.status = AssetStatus.COMPLETED
-                                    updated_assets += 1
-                                    local_uploaded = True
-                                    recovered_any = True
-                                    logger.info(f"[CONSOLIDATE] Recovered local asset {asset.id} and uploaded to NAS.")
-                                except Exception as e:
-                                    logger.warning(f"[CONSOLIDATE] Failed to recover local asset {asset.id}: {e}")
-    
-                        if not local_uploaded:
-                            if asset.status in (AssetStatus.READY_FOR_UPLOAD, AssetStatus.UPLOADING, AssetStatus.RELEVANCE_PASSED):
-                                logger.info(
-                                    f"[CONSOLIDATE] Asset {asset.id} is in in-flight status {asset.status}; "
-                                    "preserving status for upload pipeline instead of marking FAILED."
-                                )
-                                continue
-                            logger.warning(
-                                f"[CONSOLIDATE] Asset {asset.id} not found in NAS consolidated directory for job {job_id}. "
-                                "Marking status as FAILED."
+                        local_stragglers.append((asset, fn))
+
+                for asset, asset_fn in on_nas_assets:
+                    asset.nas_path = asset_files.make_remote_path(f"{images_dir}/{asset_fn}")
+                    stem = Path(asset_fn).stem
+                    found_annot = None
+                    for ext in (".json", ".xml", ".txt"):
+                        if f"{stem}{ext}" in annot_names_set:
+                            found_annot = f"{stem}{ext}"
+                            break
+                    if found_annot:
+                        asset.annotation_nas_path = asset_files.make_remote_path(f"{annotations_dir}/{found_annot}")
+                    asset.status = AssetStatus.COMPLETED
+                    updated_assets += 1
+
+                for asset, asset_fn in local_stragglers:
+                    if job_target is not None and updated_assets >= job_target:
+                        asset.status = AssetStatus.SURPLUS
+                        md = dict(asset.asset_metadata or {})
+                        md["trimmed_as_surplus"] = True
+                        md["surplus_trimmed_at"] = datetime.now(timezone.utc).isoformat()
+                        asset.asset_metadata = md
+                        logger.info(
+                            f"[CONSOLIDATE] Target {job_target} already reached ({updated_assets}/{job_target}); "
+                            f"marking straggler asset {asset.id} as SURPLUS instead of uploading."
+                        )
+                        continue
+                    # Last-resort fallback: check if local image exists and upload it right now
+                    local_uploaded = False
+                    if asset.nas_path and not asset_files.is_remote(asset.nas_path):
+                        p = Path(asset.nas_path)
+                        if p.is_file():
+                            try:
+                                client.upload(p, f"{images_dir}/{asset_fn}")
+                                asset.nas_path = asset_files.make_remote_path(f"{images_dir}/{asset_fn}")
+                                if asset.annotation_nas_path and not asset_files.is_remote(asset.annotation_nas_path):
+                                    ann_p = Path(asset.annotation_nas_path)
+                                    if ann_p.is_file():
+                                        ann_fn = f"{Path(asset_fn).stem}{ann_p.suffix}"
+                                        client.upload(ann_p, f"{annotations_dir}/{ann_fn}")
+                                        asset.annotation_nas_path = asset_files.make_remote_path(f"{annotations_dir}/{ann_fn}")
+                                asset.status = AssetStatus.COMPLETED
+                                updated_assets += 1
+                                local_uploaded = True
+                                recovered_any = True
+                                logger.info(f"[CONSOLIDATE] Recovered local asset {asset.id} and uploaded to NAS.")
+                            except Exception as e:
+                                logger.warning(f"[CONSOLIDATE] Failed to recover local asset {asset.id}: {e}")
+
+                    if not local_uploaded:
+                        if asset.status in (AssetStatus.READY_FOR_UPLOAD, AssetStatus.UPLOADING, AssetStatus.RELEVANCE_PASSED):
+                            logger.info(
+                                f"[CONSOLIDATE] Asset {asset.id} is in in-flight status {asset.status}; "
+                                "preserving status for upload pipeline instead of marking FAILED."
                             )
-                            asset.status = AssetStatus.FAILED
-                            failed_assets += 1
+                            continue
+                        logger.warning(
+                            f"[CONSOLIDATE] Asset {asset.id} not found in NAS consolidated directory for job {job_id}. "
+                            "Marking status as FAILED."
+                        )
+                        asset.status = AssetStatus.FAILED
+                        failed_assets += 1
     
                 if recovered_any:
-                    final_images = list(client.walk(images_dir))
-                    final_annots = list(client.walk(annotations_dir)) if client.exists(annotations_dir) else []
+                    final_images, final_annots = _collect_run_files(client, remote_job_dir, asset_order, filename_order)
                     manifest_payload["total_images"] = len(final_images)
                     manifest_payload["total_annotations"] = len(final_annots)
                     manifest_payload["images"] = [
                         {"filename": Path(e.path).name, "rel_path": f"images/{Path(e.path).name}", "size": e.size}
-                        for e in sorted(final_images, key=lambda x: x.path)
+                        for e in final_images
                     ]
                     manifest_payload["annotations"] = [
                         {"filename": Path(e.path).name, "rel_path": f"annotations/{Path(e.path).name}", "size": e.size}
-                        for e in sorted(final_annots, key=lambda x: x.path)
+                        for e in final_annots
                     ]
                     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
                         json.dump(manifest_payload, tf, indent=2)

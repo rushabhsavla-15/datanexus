@@ -259,6 +259,15 @@ def upload_and_verify_annotation(
     mask_bytes = extract_or_generate_mask_bytes(sub.raw_content, clean_subpath, task_type)
     mask_stem = image_p.stem
 
+    nas_cfg = None
+    if not is_mock:
+        try:
+            from app.curation.services.nas_config_service import NasConfigService
+            nas_svc = NasConfigService(db)
+            nas_cfg = nas_svc.get()
+        except Exception:
+            nas_cfg = None
+
     if is_mock:
         final_file = resolve_local_storage_path(
             target_json_path,
@@ -358,9 +367,10 @@ def upload_and_verify_annotation(
         finally:
             Path(tmp_local).unlink(missing_ok=True)
 
-    # Mark item submitted for admin review (never overwrite already-accepted or dumped items)
+    # Mark item submitted for admin review (never overwrite already-accepted, dumped, or re-submitted items)
     if (item.item_state or "").upper() not in ("VERIFIED_COMPLETE", "COMPLETED", "DUMPED"):
-        item.item_state = "SUBMITTED"
+        if (item.item_state or "").upper() != "RE_SUBMITTED":
+            item.item_state = "SUBMITTED"
         item.error = None
     if sub.validation_state not in ("APPROVED", "REJECTED"):
         sub.validation_state = "VALID"
@@ -495,6 +505,15 @@ def upload_and_verify_annotations_batch(
     is_mock = mock_base_dir is not None or local_dataset or not rclone_cfg.exists() or rclone_cfg.stat().st_size == 0
     workspace_path = assignment.workspace_path or f"assignments/assignment_{assignment.id}"
 
+    nas_cfg = None
+    if not is_mock:
+        try:
+            from app.curation.services.nas_config_service import NasConfigService
+            nas_svc = NasConfigService(db)
+            nas_cfg = nas_svc.get()
+        except Exception:
+            nas_cfg = None
+
     if is_mock:
         ws_dir = resolve_local_storage_path(
             workspace_path,
@@ -525,6 +544,34 @@ def upload_and_verify_annotations_batch(
                 shutil.copy2(str(src_mask), str(ds_masks / f"{stem}.png"))
         batch_masks_dir = cache_base / f"assignment_{assignment.id}" / "staged_masks"
         shutil.rmtree(batch_masks_dir, ignore_errors=True)
+    elif nas_cfg is not None:
+        from app.curation.connectors.nas.base import open_client
+        from app.curation.services.nas_config_service import NasConfigService
+
+        nas_svc = NasConfigService(db)
+        ws_images_rel = workspace_path.strip("/")
+        ws_masks_rel = f"{workspace_path.strip('/')}/masks"
+        ds_masks_rel = f"{dataset.remote_path.strip('/')}/masks"
+        batch_masks_dir = cache_base / f"assignment_{assignment.id}" / "staged_masks"
+
+        with open_client(nas_svc.params_for(nas_cfg)) as client:
+            for sub, item, json_rel_path in valid_subs:
+                src = batch_staging_dir / json_rel_path
+                dst_rel = f"{ws_images_rel}/{Path(json_rel_path).name}"
+                client.upload(src, dst_rel)
+                remote_size = client.size(dst_rel)
+                if remote_size is None or remote_size != expected_files[json_rel_path]:
+                    raise RuntimeError(f"Batch verification size mismatch for {dst_rel}")
+                stem = Path(json_rel_path).stem
+                src_mask = batch_masks_dir / f"{stem}.png"
+                if src_mask.exists():
+                    try:
+                        client.upload(src_mask, f"{ws_masks_rel}/{stem}.png")
+                        client.upload(src_mask, f"{ds_masks_rel}/{stem}.png")
+                    except Exception:
+                        pass
+        if batch_masks_dir.exists():
+            shutil.rmtree(batch_masks_dir, ignore_errors=True)
     else:
         # Real Rclone: Single batch copy + single verify
         config_path = str(rclone_cfg)
@@ -648,10 +695,11 @@ def upload_and_verify_annotations_batch(
     # Clean up local staging directory
     shutil.rmtree(batch_staging_dir, ignore_errors=True)
 
-    # Update database items in one single commit (submitted for admin review; never overwrite finalized items)
+    # Update database items in one single commit (submitted for admin review; never overwrite finalized/re-submitted items)
     for sub, item, _ in valid_subs:
         if (item.item_state or "").upper() not in ("VERIFIED_COMPLETE", "COMPLETED", "DUMPED"):
-            item.item_state = "SUBMITTED"
+            if (item.item_state or "").upper() != "RE_SUBMITTED":
+                item.item_state = "SUBMITTED"
             item.error = None
         if sub.validation_state not in ("APPROVED", "REJECTED"):
             sub.validation_state = "VALID"

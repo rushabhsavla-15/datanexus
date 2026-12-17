@@ -20,7 +20,7 @@ export function Pagination({ offset, limit, total, onOffsetChange }: PaginationP
   const rangeEnd = Math.min(offset + limit, total)
 
   return (
-    <div className="flex items-center justify-between gap-4 px-1 py-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-4 px-1 py-2">
       <span className="text-sm text-muted-foreground">
         {rangeStart}–{rangeEnd} of {total}
       </span>
@@ -32,6 +32,7 @@ export function Pagination({ offset, limit, total, onOffsetChange }: PaginationP
           type="button"
           variant="outline"
           size="icon"
+          aria-label="Previous page"
           disabled={offset === 0}
           onClick={() => onOffsetChange(Math.max(0, offset - limit))}
         >
@@ -41,6 +42,7 @@ export function Pagination({ offset, limit, total, onOffsetChange }: PaginationP
           type="button"
           variant="outline"
           size="icon"
+          aria-label="Next page"
           disabled={offset + limit >= total}
           onClick={() => onOffsetChange(offset + limit)}
         >

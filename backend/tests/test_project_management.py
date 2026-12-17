@@ -1,8 +1,14 @@
 """Tests for Project Management Domain."""
 
+import hashlib
+import json
 import os
 import uuid
+from pathlib import Path
+from zipfile import ZipFile
+
 import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -11,9 +17,11 @@ from app.auth.models import User
 from app.core.security import hash_password
 from app.db.session import get_db
 from app.main import app
-from app.project.models import Project
-from app.project.schemas import ProjectCreateRequest, ProjectUpdateRequest, ProjectJobCreateRequest, ProjectAssignmentCreateRequest
+from app.project.models import DatasetVersion, Project
+from app.project.schemas import DatasetVersionCreateRequest, ProjectCreateRequest, ProjectUpdateRequest, ProjectJobCreateRequest, ProjectAssignmentCreateRequest
 from app.project.service import ProjectService
+from app.core.exceptions import StorageError
+from app.curation.connectors.nas.base import NasConnectionParams
 from app.curation.db.models.job import Job
 from app.curation.db.models.job_source_task import JobSourceTask
 from app.curation.db.models.asset import Asset
@@ -68,6 +76,64 @@ def test_annotator_user(db_session: Session) -> User:
     db_session.commit()
     db_session.refresh(u)
     return u
+
+
+@pytest.mark.parametrize("storage", ["nas", "local", "failed_nas"])
+def test_freeze_dataset_version_storage(db_session, tmp_path, monkeypatch, storage):
+    from app.project import export_engine
+
+    nas_root = tmp_path / "nas"
+    nas_root.mkdir()
+    monkeypatch.setenv("LOCAL_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setattr(
+        export_engine, "get_active_storage_params",
+        lambda: NasConnectionParams(protocol="local", share=str(nas_root)) if storage == "nas" else None,
+    )
+
+    project = Project(
+        name="Dog release", project_code="PRJ-DOG-TEST", task_type="OBJECT_DETECTION",
+        target_labels=["dog"], status="DRAFT", nas_path="/projects/dog",
+        storage_destination="local" if storage == "local" else "nas",
+    )
+    db_session.add(project)
+    db_session.flush()
+    project_id = project.id
+    image_path = tmp_path / "dog.jpg"
+    Image.new("RGB", (40, 32)).save(image_path)
+    monkeypatch.setattr(export_engine.ExportEngine, "_gather_project_data", lambda db, project: [{
+        "filename": image_path.name,
+        "image_path": image_path,
+        "annotation_json": {"shapes": [{"label": "dog", "shape_type": "rectangle", "points": [[1, 2], [20, 22]]}]},
+    }])
+    request = DatasetVersionCreateRequest(version_tag="v1.0", export_format="LABELME", description="First release")
+
+    if storage == "failed_nas":
+        with pytest.raises(StorageError, match="Enable NAS storage"):
+            ProjectService.create_project_version(db_session, project_id, request)
+        assert db_session.query(DatasetVersion).filter_by(project_id=project_id).count() == 0
+        assert not list((tmp_path / "work" / "exports").glob("*.zip"))
+        return
+
+    version = ProjectService.create_project_version(db_session, project_id, request)
+    local_archive = Path(version.storage_path)
+    assert local_archive.is_file()
+    with ZipFile(local_archive) as zip_file:
+        assert any(name.endswith("/dog.jpg") for name in zip_file.namelist())
+    assert version.manifest["description"] == "First release"
+
+    if storage == "nas":
+        version_dir = nas_root / "projects" / "dog" / "versions" / "v1.0"
+        published_archive = version_dir / "dataset.zip"
+        assert published_archive.read_bytes() == local_archive.read_bytes()
+        manifest = json.loads((version_dir / "manifest.json").read_text())
+        assert manifest == version.manifest
+        assert manifest["sha256"] == hashlib.sha256(published_archive.read_bytes()).hexdigest()
+        assert manifest["nas_storage_path"] == "nas://projects/dog/versions/v1.0/dataset.zip"
+    else:
+        assert list(nas_root.iterdir()) == []
+
+    with pytest.raises(ValueError, match="already exists"):
+        ProjectService.create_project_version(db_session, project_id, request)
 
 
 def test_project_lifecycle_crud(db_session: Session, test_admin_user: User):

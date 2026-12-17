@@ -88,11 +88,29 @@ export function AssignmentNewPage() {
     setError(null)
     setSubmitting(true)
     try {
+      const scope = selectedDir === '__ALL__' ? '' : selectedDir
+      const countNum = Number(targetCount)
+      try {
+        const check = await getDatasetEligibleCount(Number(selectedDatasetId), scope, 'RECURSIVE', countNum)
+        const missingCount = check.selected_unannotated_count ?? 0
+        if (missingCount > 0) {
+          const totalCount = Math.min(countNum, check.eligible_count)
+          const proceed = window.confirm(
+            `Warning: ${missingCount} out of ${totalCount} image(s) in this assignment do not have annotation (.json) files.\n\nWill you still like to continue and send the assignment?`
+          )
+          if (!proceed) {
+            setSubmitting(false)
+            return
+          }
+        }
+      } catch {
+        // Fallback to direct creation if pre-check fails
+      }
       const payload = {
         dataset_id: Number(selectedDatasetId),
         annotator_id: Number(selectedUserId),
-        requested_count: Number(targetCount),
-        directory_scope: selectedDir === '__ALL__' ? '' : selectedDir,
+        requested_count: countNum,
+        directory_scope: scope,
         scope_type: 'RECURSIVE',
       }
       const created = await createAssignment(payload)
@@ -117,7 +135,7 @@ export function AssignmentNewPage() {
         }
       />
 
-      <div className="mx-auto max-w-2xl p-6">
+      <div className="mx-auto w-full max-w-2xl page-gutter">
         <Card>
           <CardHeader>
             <CardTitle>Allocate Work to Annotator</CardTitle>

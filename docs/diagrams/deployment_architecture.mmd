@@ -1,0 +1,37 @@
+flowchart TB
+    subgraph Workstation["Annotator workstation"]
+        Client["Local App Python environment"]
+        Tool["X-AnyLabeling Python environment"]
+        Files["ROOT/current and ROOT/state"]
+        Client <-->|Local files| Files
+        Tool <-->|Local files| Files
+        Client -->|Starts process| Tool
+    end
+    Browser["Admin browser"]
+    subgraph Compose["Docker Compose server"]
+        Gateway["Nginx gateway"]
+        API["FastAPI and Uvicorn"]
+        PG[(PostgreSQL data volume)]
+        R[(Redis data volume)]
+        Beat["Celery Beat"]
+        W["I/O, batch and reporting workers"]
+        GPU["Filtering worker with GPU profile"]
+        Sync["Standalone sync worker"]
+        Shared["Storage volumes for datasets, work and staging"]
+        Gateway --> API
+        API <--> PG
+        API <--> R
+        Beat --> R
+        R <--> W
+        R <--> GPU
+        W <--> PG
+        GPU --> Shared
+        W <--> Shared
+        Sync <--> PG
+        API <--> Shared
+        Sync <--> Shared
+    end
+    Browser -->|Web UI and API| Gateway
+    Client -->|Desktop API| Gateway
+    W <--> NAS["External NAS"]
+    Sync <--> NAS

@@ -45,6 +45,14 @@ logger = logging.getLogger(__name__)
 
 @celery_app.task(name="app.tasks.orchestration_tasks.on_source_finished", bind=True)
 def on_source_finished(self, results, job_id: str, job_source_task_id: str):
+    if results and any(isinstance(result, dict) and result.get("already_running") for result in results):
+        results = [
+            result for result in results
+            if not (isinstance(result, dict) and result.get("already_running"))
+        ]
+        if not results:
+            return
+
     job_uuid = uuid.UUID(job_id)
     task_uuid = uuid.UUID(job_source_task_id)
     bind_job_context(job_id, job_source_task_id)
@@ -118,7 +126,7 @@ def on_source_finished(self, results, job_id: str, job_source_task_id: str):
         elif has_remaining:
             final_status = JobSourceTaskStatus.PARTIALLY_PROCESSED
             window_waiting = True
-        elif had_errors or (task.source_type == SourceType.KAGGLE.value and task.error_count):
+        elif had_errors or (task.source_type in (SourceType.KAGGLE.value, SourceType.NAS_SHARE.value) and task.error_count):
             final_status = JobSourceTaskStatus.COMPLETED_PARTIAL
         else:
             final_status = JobSourceTaskStatus.COMPLETED

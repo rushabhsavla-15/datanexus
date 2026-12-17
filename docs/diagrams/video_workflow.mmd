@@ -1,0 +1,16 @@
+flowchart TD
+    A["Choose NAS Videos and FPS"] --> B["Discover and order one shard per clip"]
+    B --> C["Download clip to scratch"]
+    C --> D["Decode frames and sample configured cadence"]
+    D --> E["Apply adaptive selection when enabled"]
+    E -->|Selected| F["Admit candidate and submit for inference"]
+    E -->|Skipped| D
+    F --> G["Stage JPEG with video identity and frame ordinal"]
+    G --> H["Persist asset and shard checkpoint"]
+    H -->|Window fills or interrupted| I["Resume shard and rebuild selector state"]
+    I --> D
+    H -->|Clip extends| D
+    H -->|Clip exhausted| J["Dispatch next pending clip"]
+    J -->|Clip available| C
+    J -->|Source complete| K["Publish ordered assets and hand off dataset"]
+    K --> L["Gallery and assignment ordering"]

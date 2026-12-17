@@ -37,8 +37,10 @@ from app.annotation.models import (
     Dataset,
     DatasetFile,
 )
-from app.curation.connectors.nas.base import open_client
+from app.core.exceptions import StorageError
+from app.curation.connectors.nas.base import NasClient, join_relpath, open_client
 from app.curation.db.models.asset import Asset
+from app.curation.domain.nas_video_sequence import catalog_asset_id, nas_media_order
 from app.curation.db.models.job import Job
 from app.curation.services.nas_config_service import get_active_storage_params
 from app.project.models import Project
@@ -59,6 +61,13 @@ def _compute_sha256(filepath: Path) -> str:
     return h.hexdigest()
 
 
+def _read_nas_file(client: NasClient, remote_path: str) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="project-export-") as tmp_dir:
+        local_path = Path(tmp_dir) / "download"
+        client.download(remote_path, local_path)
+        return local_path.read_bytes()
+
+
 class ExportEngine:
     @classmethod
     def build_export(
@@ -68,6 +77,8 @@ class ExportEngine:
         export_format: str,
         output_zip_path: Optional[Path] = None,
         train_split: float = 0.8,
+        *,
+        copy_to_nas: bool = True,
     ) -> Dict[str, Any]:
         project = db.get(Project, project_id)
         if not project:
@@ -110,12 +121,14 @@ class ExportEngine:
                 nas_root = Path(os.getenv("LOCAL_WORK_DIR", "/app/work_data"))
                 exports_dir = nas_root / "exports"
                 exports_dir.mkdir(parents=True, exist_ok=True)
-                output_zip_path = exports_dir / f"{project.project_code}_{fmt}_{datetime.now().strftime('%Y%m%d%H%M%S')}.zip"
+                timestamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+                output_zip_path = exports_dir / f"{project.project_code}_{fmt}_{timestamp}.zip"
 
             output_zip_path.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(output_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for root, _, files in os.walk(staging_dir):
-                    for file in files:
+                for root, dirs, files in os.walk(staging_dir):
+                    dirs.sort()
+                    for file in sorted(files):
                         p = Path(root) / file
                         arcname = p.relative_to(staging_dir)
                         zf.write(p, arcname)
@@ -123,16 +136,14 @@ class ExportEngine:
             size_bytes = output_zip_path.stat().st_size
             sha256 = _compute_sha256(output_zip_path)
 
-            # If NAS storage is active and project has nas_path, also copy export to NAS
-            try:
-                params = get_active_storage_params()
-                if params and project.nas_path:
-                    remote_export_path = f"{project.nas_path.strip('/')}/exports/{output_zip_path.name}"
-                    with open_client(params) as client:
-                        client.makedirs(f"{project.nas_path.strip('/')}/exports")
-                        client.upload_file(output_zip_path, remote_export_path)
-            except Exception as e:
-                logger.warning(f"Could not copy export zip to NAS storage: {e}")
+            if copy_to_nas and project.nas_path:
+                try:
+                    params = get_active_storage_params()
+                    if params:
+                        with open_client(params) as client:
+                            client.upload(output_zip_path, join_relpath(project.nas_path, "exports", output_zip_path.name))
+                except Exception:
+                    logger.warning("Could not copy project export to NAS for %s", project_id, exc_info=True)
 
             result: Dict[str, Any] = {
                 "zip_path": str(output_zip_path),
@@ -151,6 +162,48 @@ class ExportEngine:
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+    @staticmethod
+    def publish_version(project: Project, archive: Path, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        """Publish the frozen archive first and its manifest after verification."""
+        if project.storage_destination == "local":
+            return manifest
+        if not project.nas_path:
+            raise StorageError("Set a NAS folder on the project before freezing a version.")
+
+        try:
+            params = get_active_storage_params()
+            if params is None:
+                raise StorageError("Enable NAS storage before freezing this project.")
+
+            version_dir = join_relpath(project.nas_path, "versions", manifest["version_tag"])
+            archive_rel = join_relpath(version_dir, "dataset.zip")
+            manifest_rel = join_relpath(version_dir, "manifest.json")
+            published = {
+                **manifest,
+                "nas_storage_path": f"nas://{archive_rel}",
+                "nas_manifest_path": f"nas://{manifest_rel}",
+            }
+            with open_client(params) as client, tempfile.TemporaryDirectory(prefix="version-manifest-") as tmp_dir:
+                if client.exists(manifest_rel):
+                    existing = json.loads(_read_nas_file(client, manifest_rel))
+                    if existing.get("project_code") != project.project_code:
+                        raise StorageError("A different project already uses this version folder on the NAS.")
+                client.upload(archive, archive_rel)
+                if client.size(archive_rel) != archive.stat().st_size:
+                    raise StorageError("The NAS archive size did not match the local ZIP. Retry freezing the version.")
+
+                manifest_file = Path(tmp_dir) / "manifest.json"
+                manifest_file.write_text(json.dumps(published, indent=2), encoding="utf-8")
+                client.upload(manifest_file, manifest_rel)
+                if client.size(manifest_rel) != manifest_file.stat().st_size:
+                    raise StorageError("The NAS manifest could not be verified. Retry freezing the version.")
+            return published
+        except StorageError:
+            raise
+        except Exception as exc:
+            logger.warning("Could not publish dataset version to NAS for %s", project.id, exc_info=True)
+            raise StorageError("Could not save the dataset version to the NAS. Check the connection and retry.") from exc
+
     @classmethod
     def _gather_project_data(cls, db: Session, project: Project) -> List[Dict[str, Any]]:
         """Collect image files and annotation payloads from datasets and jobs."""
@@ -158,9 +211,14 @@ class ExportEngine:
         params = get_active_storage_params()
 
         # 1. Look for Annotation Datasets
-        datasets = db.query(Dataset).filter(Dataset.project_id == project.id).all()
+        datasets = db.query(Dataset).filter(Dataset.project_id == project.id).order_by(Dataset.id).all()
         for ds in datasets:
-            files = db.query(DatasetFile).filter(DatasetFile.dataset_id == ds.id, DatasetFile.category == "IMAGE").all()
+            files = (
+                db.query(DatasetFile)
+                .filter(DatasetFile.dataset_id == ds.id, DatasetFile.category == "IMAGE")
+                .order_by(DatasetFile.normalized_path, DatasetFile.id)
+                .all()
+            )
             for f in files:
                 # Find latest submission
                 sub = (
@@ -175,7 +233,9 @@ class ExportEngine:
                 if sub_json is None:
                     from app.project.models import AnnotationReview
                     try:
-                        stem_uuid = uuid.UUID(Path(f.basename).stem)
+                        stem_uuid = catalog_asset_id(f.basename)
+                        if stem_uuid is None:
+                            raise ValueError("File does not have an asset ID")
                         rev = (
                             db.query(AnnotationReview)
                             .filter(
@@ -236,10 +296,7 @@ class ExportEngine:
                                 if not client.exists(remote_file):
                                     remote_file = f"{ds.remote_path.strip('/')}/images/{f.basename}"
                                 if client.exists(remote_file):
-                                    local_tmp = Path(tempfile.gettempdir()) / f"exp_img_{f.id}_{f.basename}"
-                                    client.download_file(remote_file, local_tmp)
-                                    img_bytes = local_tmp.read_bytes()
-                                    img_path = local_tmp
+                                    img_bytes = _read_nas_file(client, remote_file)
                     except Exception as e:
                         logger.debug(f"Could not download file {f.basename} via NAS client: {e}")
 
@@ -255,9 +312,7 @@ class ExportEngine:
                         with open_client(params) as client:
                             remote_mask = f"{ds.remote_path.strip('/')}/masks/{Path(f.basename).stem}.png"
                             if client.exists(remote_mask):
-                                local_m_tmp = Path(tempfile.gettempdir()) / f"exp_mask_{f.id}_{Path(f.basename).stem}.png"
-                                client.download_file(remote_mask, local_m_tmp)
-                                mask_bytes = local_m_tmp.read_bytes()
+                                mask_bytes = _read_nas_file(client, remote_mask)
                     except Exception:
                         pass
 
@@ -273,9 +328,14 @@ class ExportEngine:
 
         # 2. Look for curation Jobs / Assets if datasets had none
         if not items:
-            jobs = db.query(Job).filter(Job.project_id == project.id).all()
+            jobs = db.query(Job).filter(Job.project_id == project.id).order_by(Job.id).all()
             for j in jobs:
-                assets = db.query(Asset).filter(Asset.job_id == j.id).all()
+                assets = (
+                    db.query(Asset)
+                    .filter(Asset.job_id == j.id)
+                    .order_by(*nas_media_order(), Asset.discovered_at, Asset.id)
+                    .all()
+                )
                 for a in assets:
                     img_bytes = None
                     img_path = Path(a.nas_path) if a.nas_path and os.path.exists(a.nas_path) else None
@@ -285,10 +345,7 @@ class ExportEngine:
                         try:
                             remote_p = str(a.nas_path)[6:]
                             with open_client(params) as client:
-                                local_tmp = Path(tempfile.gettempdir()) / f"exp_asset_{a.id}_{Path(remote_p).name}"
-                                client.download_file(remote_p, local_tmp)
-                                img_path = local_tmp
-                                img_bytes = local_tmp.read_bytes()
+                                img_bytes = _read_nas_file(client, remote_p)
                         except Exception:
                             pass
 
@@ -305,9 +362,7 @@ class ExportEngine:
                             try:
                                 with open_client(params) as client:
                                     if client.exists(remote_json_p):
-                                        tmp_j = Path(tempfile.gettempdir()) / f"exp_ann_{a.id}.json"
-                                        client.download_file(remote_json_p, tmp_j)
-                                        ann_json = json.loads(tmp_j.read_text(encoding="utf-8"))
+                                        ann_json = json.loads(_read_nas_file(client, remote_json_p))
                             except Exception:
                                 pass
 

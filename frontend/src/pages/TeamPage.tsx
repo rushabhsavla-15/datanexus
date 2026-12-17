@@ -189,12 +189,12 @@ export function TeamPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         {error && (
           <div className="rounded-md border border-line-red bg-red-lightest p-4 text-sm text-red-text">{error}</div>
         )}
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="summary-grid gap-4">
           <Card className="p-4">
             <div className="flex items-center gap-3">
               <div className="rounded-lg bg-primary/10 p-2 text-primary">

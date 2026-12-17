@@ -49,7 +49,7 @@ export function SyncJobsPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         <Card>
           <CardHeader>
             <CardTitle className="text-lg">Durable Sync Job Queue</CardTitle>

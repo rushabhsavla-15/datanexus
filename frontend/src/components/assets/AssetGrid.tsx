@@ -10,7 +10,7 @@ export function AssetGrid({ assets, isLoading }: { assets: AssetResponse[] | und
 
   if (isLoading) {
     return (
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,9rem),1fr))] gap-3">
         {Array.from({ length: 12 }).map((_, i) => (
           <Skeleton key={i} className="aspect-square w-full" />
         ))}
@@ -29,7 +29,7 @@ export function AssetGrid({ assets, isLoading }: { assets: AssetResponse[] | und
 
   return (
     <>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,9rem),1fr))] gap-3">
         {assets.map((asset) => (
           <AssetCard key={asset.id} asset={asset} onClick={() => setSelected(asset)} />
         ))}

@@ -74,6 +74,7 @@ class HeartbeatResponse(BaseModel):
 
 
 class DatasetCreate(BaseModel):
+    project_id: Optional[UUID] = None
     title: Optional[str] = None
     name: str
     description: Optional[str] = None
@@ -86,6 +87,7 @@ class DatasetCreate(BaseModel):
 
 class DatasetOut(BaseModel):
     id: int
+    project_id: Optional[UUID] = None
     title: Optional[str] = None
     name: str
     description: Optional[str] = None

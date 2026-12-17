@@ -1,16 +1,14 @@
+import { TableScroll } from '@/components/ui/table'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   FolderKanbanIcon,
   PlusIcon,
   LayersIcon,
-  HardDriveIcon,
   DatabaseIcon,
   UserCheckIcon,
   ArrowRightIcon,
   RefreshCwIcon,
-  ShieldCheckIcon,
-  ActivityIcon,
   BellIcon,
 } from 'lucide-react'
 
@@ -135,7 +133,7 @@ export function DashboardPage() {
         }
       />
 
-      <div className="flex flex-col gap-6 p-6">
+      <div className="flex flex-col gap-6 page-gutter">
         {error && (
           <div className="rounded-md border border-line-red bg-red-lightest p-4 text-sm text-red-text">
             {error}
@@ -143,10 +141,10 @@ export function DashboardPage() {
         )}
 
         {/* 4 Primary Metric Cards */}
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="summary-grid gap-4">
           <Link to="/projects" className="block group">
             <Card className="p-4 space-y-2 transition-colors group-hover:border-primary/60 group-hover:bg-muted/20">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">Active Projects</span>
                 <FolderKanbanIcon className="size-4 text-primary" />
               </div>
@@ -162,7 +160,7 @@ export function DashboardPage() {
 
           <Link to="/projects" className="block group">
             <Card className="p-4 space-y-2 transition-colors group-hover:border-primary/60 group-hover:bg-muted/20">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">Curated Assets</span>
                 <LayersIcon className="size-4 text-green-text" />
               </div>
@@ -180,7 +178,7 @@ export function DashboardPage() {
 
           <a href="#annotator-workload" className="block group">
             <Card className="p-4 space-y-2 transition-colors group-hover:border-primary/60 group-hover:bg-muted/20">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">Annotation Batches</span>
                 <DatabaseIcon className="size-4 text-primary-text" />
               </div>
@@ -203,7 +201,7 @@ export function DashboardPage() {
             className="block group"
           >
             <Card className="p-4 space-y-2 transition-colors group-hover:border-amber-500/60 group-hover:bg-muted/20">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">Review Queue</span>
                 <UserCheckIcon className="size-4 text-yellow-text" />
               </div>
@@ -225,9 +223,9 @@ export function DashboardPage() {
         </div>
 
         {/* Central Workspace Content */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+        <div className="grid min-w-0 grid-cols-1 items-start gap-6 xl:grid-cols-3">
           {/* Left Column (2 Cols): Active Projects + Assignment Distribution + Annotator Workload */}
-          <div className="lg:col-span-2 flex flex-col gap-6">
+          <div className="flex min-w-0 flex-col gap-6 xl:col-span-2">
             <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-3">
               <div>
@@ -271,7 +269,7 @@ export function DashboardPage() {
                       <Link
                         key={p.id}
                         to={`/projects/${p.id}`}
-                        className="flex items-center justify-between gap-4 rounded-md px-2 -mx-2 py-3.5 transition-colors hover:bg-muted/40"
+                        className="flex flex-wrap items-center justify-between gap-4 rounded-md px-2 -mx-2 py-3.5 transition-colors hover:bg-muted/40"
                       >
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2">
@@ -305,81 +303,6 @@ export function DashboardPage() {
               </CardContent>
             </Card>
 
-            {/* Manual Annotation (NAS-Only) Projects */}
-            {manualOverview && manualOverview.projects.filter((mp) => !mp.project_id).length > 0 && (
-              <Card>
-                <CardHeader className="flex flex-row items-center justify-between pb-3">
-                  <div>
-                    <CardTitle className="text-base font-semibold">Manual Annotation Projects (NAS)</CardTitle>
-                    <CardDescription>
-                      Annotation-only projects created directly from existing NAS image folders.
-                    </CardDescription>
-                  </div>
-                  <Button asChild variant="ghost" size="sm">
-                    <Link to="/manual-assignments" className="gap-1 text-xs">
-                      Manage <ArrowRightIcon className="size-3.5" />
-                    </Link>
-                  </Button>
-                </CardHeader>
-                <CardContent>
-                  <div className="divide-y">
-                    {manualOverview.projects
-                      .filter((mp) => !mp.project_id)
-                      .map((mp) => (
-                        <div key={mp.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2">
-                          <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <Link
-                                  to="/manual-assignments"
-                                  className="font-semibold text-sm text-foreground hover:text-primary hover:underline truncate"
-                                >
-                                  {mp.title}
-                                </Link>
-                                <Badge variant="outline" className="font-mono text-[10px] px-1.5 py-0">
-                                  {mp.catalog_state}
-                                </Badge>
-                                <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-                                  {mp.project_status}
-                                </Badge>
-                              </div>
-                              <p className="text-xs text-muted-foreground font-mono truncate">
-                                {mp.remote_name}:{mp.remote_path} • {mp.total_images} images ({mp.available_images}{' '}
-                                available, {mp.assigned_images} assigned, {mp.completed_images} completed)
-                              </p>
-                            </div>
-                            <div className="w-36 shrink-0 space-y-1">
-                              <div className="flex justify-between text-[11px] font-mono">
-                                <span className="text-muted-foreground">Progress</span>
-                                <span>{mp.progress_percent}%</span>
-                              </div>
-                              <Progress value={mp.progress_percent} className="h-1.5" />
-                            </div>
-                          </div>
-                          {mp.assignments.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-0.5">
-                              {mp.assignments.map((a) => (
-                                <Link
-                                  key={a.id}
-                                  to={`/annotation/assignments/${a.id}`}
-                                  className="inline-flex items-center gap-1.5 rounded border border-line-subtlest bg-muted/40 px-2 py-0.5 text-[11px] font-mono hover:border-primary/60 hover:bg-muted"
-                                >
-                                  <span className="font-semibold text-primary">#{a.id}</span>
-                                  <span>{a.annotator_username}</span>
-                                  <span className="text-muted-foreground">
-                                    ({a.completed_count}/{a.allocated_count})
-                                  </span>
-                                </Link>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
             {(overview || manualOverview) && (
               <>
                 <Card>
@@ -387,8 +310,9 @@ export function DashboardPage() {
                     <CardTitle className="text-base font-semibold">Project Assignment Distribution</CardTitle>
                     <CardDescription>Total, assigned, remaining unassigned, and review status per project</CardDescription>
                   </CardHeader>
-                  <CardContent className="overflow-x-auto">
-                    <table className="w-full text-xs">
+                  <CardContent>
+                    <TableScroll>
+                      <table className="w-full text-xs">
                       <thead className="text-muted-foreground border-b">
                         <tr>
                           <th className="py-2 pr-3 text-left whitespace-nowrap">Project</th>
@@ -425,7 +349,7 @@ export function DashboardPage() {
                             return (
                               <tr key={`manual-${mp.id}`} className="border-b last:border-0">
                                 <td className="py-2 pr-3 font-medium whitespace-nowrap">
-                                  <Link to="/manual-assignments" className="text-primary hover:underline">
+                                  <Link to={`/annotation/datasets/${mp.id}`} className="text-primary hover:underline">
                                     {mp.title}
                                   </Link>
                                   <Badge variant="outline" className="ml-1.5 text-[9px] px-1 py-0">
@@ -444,6 +368,7 @@ export function DashboardPage() {
                           })}
                       </tbody>
                     </table>
+                    </TableScroll>
                   </CardContent>
                 </Card>
 
@@ -563,7 +488,7 @@ export function DashboardPage() {
                                     </Link>
                                   </td>
                                   <td className="py-2 px-2.5 whitespace-nowrap">
-                                    <Link to="/manual-assignments" className="text-primary hover:underline">
+                                    <Link to="/annotation/assignments" className="text-primary hover:underline">
                                       {row.dataset_name}
                                     </Link>
                                   </td>
@@ -615,7 +540,7 @@ export function DashboardPage() {
           <div className="space-y-6">
             <Card className={submissionNotifications.length > 0 ? 'border-amber-500/40' : undefined}>
               <CardHeader className="pb-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between">
                   <div className="flex items-center gap-2">
                     <BellIcon className={`size-4 ${submissionNotifications.length > 0 ? 'text-amber-500' : 'text-muted-foreground'}`} />
                     <CardTitle className="text-base font-semibold">Submission Notifications</CardTitle>
@@ -641,7 +566,7 @@ export function DashboardPage() {
                         to={`/annotation/assignments/${n.assignment_id}`}
                         className="block rounded-md border bg-muted/30 p-2.5 text-xs transition-colors hover:border-primary/60 hover:bg-muted/70"
                       >
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-semibold text-foreground truncate">
                             {n.annotator_username} submitted Batch #{n.assignment_id}
                           </span>
@@ -659,41 +584,6 @@ export function DashboardPage() {
                     ))}
                   </div>
                 )}
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base font-semibold">Infrastructure Status</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3 text-xs">
-                <div className="flex items-center justify-between border-b pb-2">
-                  <div className="flex items-center gap-2">
-                    <HardDriveIcon className="size-3.5 text-muted-foreground" />
-                    <span>Central NAS Storage</span>
-                  </div>
-                  <Badge variant="success" className="font-mono text-[10px]">
-                    {metrics?.nas_storage_status || 'ONLINE'}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between border-b pb-2">
-                  <div className="flex items-center gap-2">
-                    <ActivityIcon className="size-3.5 text-muted-foreground" />
-                    <span>Celery Execution Mesh</span>
-                  </div>
-                  <Badge variant="success" className="font-mono text-[10px]">
-                    {metrics?.active_jobs ? `${metrics.active_jobs} Jobs Active` : 'Ready'}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
-                    <span>Desktop Protocol Port</span>
-                  </div>
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    8080 (Live Gateway)
-                  </Badge>
-                </div>
               </CardContent>
             </Card>
 
@@ -729,7 +619,7 @@ export function DashboardPage() {
                           to={targetHref}
                           className="block rounded px-1.5 py-1 -mx-1.5 text-xs space-y-0.5 border-b pb-2 last:border-0 last:pb-0 transition-colors hover:bg-muted/60"
                         >
-                          <div className="flex items-center justify-between">
+                          <div className="flex flex-wrap items-center justify-between">
                             <span className="font-semibold text-foreground truncate max-w-[150px]">
                               {act.action}
                             </span>

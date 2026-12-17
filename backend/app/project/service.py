@@ -5,6 +5,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import shutil
 import uuid
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
@@ -41,6 +42,7 @@ from app.project.schemas import (
 from app.curation.db.models.job import Job
 from app.curation.db.models.job_source_task import JobSourceTask
 from app.curation.db.models.asset import Asset
+from app.curation.domain.nas_video_sequence import catalog_asset_id, nas_media_order
 from app.curation.domain.enums import AssetStatus, JobSourceTaskStatus, JobStatus
 from app.annotation.models import (
     AnnotationSubmission,
@@ -506,57 +508,36 @@ class ProjectService:
         status_filter: Optional[str] = None,
         source_type: Optional[str] = None,
         search: Optional[str] = None,
+        pool_only: bool = False,
     ) -> ProjectImagesResponse:
         page = max(1, page)
         page_size = max(1, min(1000, page_size))
         offset = (page - 1) * page_size
 
-        # Query assets joined with jobs for this project
-        stmt = (
-            select(Asset, Job.name.label("job_name"))
-            .join(Job, Job.id == Asset.job_id)
-            .where(Job.project_id == project_id)
-        )
-
+        stmt = select(Asset, Job.name.label("job_name")).join(Job, Job.id == Asset.job_id)
+        filters = [Job.project_id == project_id]
+        if pool_only:
+            filters.append(Asset.id.in_(cls._project_catalog_files(db, project_id)))
         if status_filter and status_filter.upper() != "ALL":
-            stmt = stmt.where(Asset.status == status_filter.lower())
+            filters.append(Asset.status == status_filter.lower())
         if source_type and source_type.upper() != "ALL":
-            stmt = stmt.where(Asset.source_type == source_type.lower())
+            filters.append(Asset.source_type == source_type.lower())
         if search and search.strip():
             q = f"%{search.strip().lower()}%"
-            stmt = stmt.where(
-                or_(
-                    func.lower(Asset.original_name).like(q),
-                    func.lower(Asset.source_item_id).like(q),
-                    func.lower(Asset.nas_path).like(q),
-                    func.lower(Job.name).like(q),
-                )
-            )
+            filters.append(or_(
+                func.lower(Asset.original_name).like(q),
+                func.lower(Asset.source_item_id).like(q),
+                func.lower(Asset.nas_path).like(q),
+                func.lower(Job.name).like(q),
+            ))
 
-        count_stmt = (
-            select(func.count(Asset.id))
-            .join(Job, Job.id == Asset.job_id)
-            .where(Job.project_id == project_id)
-        )
-        if status_filter and status_filter.upper() != "ALL":
-            count_stmt = count_stmt.where(Asset.status == status_filter.lower())
-        if source_type and source_type.upper() != "ALL":
-            count_stmt = count_stmt.where(Asset.source_type == source_type.lower())
-        if search and search.strip():
-            q = f"%{search.strip().lower()}%"
-            count_stmt = count_stmt.where(
-                or_(
-                    func.lower(Asset.original_name).like(q),
-                    func.lower(Asset.source_item_id).like(q),
-                    func.lower(Asset.nas_path).like(q),
-                    func.lower(Job.name).like(q),
-                )
-            )
+        stmt = stmt.where(*filters)
+        count_stmt = select(func.count(Asset.id)).join(Job, Job.id == Asset.job_id).where(*filters)
 
         total = db.execute(count_stmt).scalar() or 0
 
         rows = db.execute(
-            stmt.order_by(desc(Asset.discovered_at)).offset(offset).limit(page_size)
+            stmt.order_by(*nas_media_order(), desc(Asset.discovered_at), Asset.id).offset(offset).limit(page_size)
         ).all()
 
         items = []
@@ -569,6 +550,7 @@ class ProjectService:
                     source_type=str(asset.source_type),
                     source_url=asset.source_url,
                     file_path=asset.nas_path or asset.original_name or f"{asset.id}.jpg",
+                    original_name=asset.original_name,
                     thumbnail_url=f"/api/v1/curation/assets/{asset.id}/file",
                     file_size_bytes=0,
                     width=asset.width,
@@ -578,6 +560,9 @@ class ProjectService:
                     dedup_score=None,
                     annotation_path=asset.annotation_nas_path,
                     has_annotations=bool(asset.annotation_nas_path),
+                    annotation_origin=(asset.asset_metadata or {}).get("annotation_origin"),
+                    needs_annotation=bool((asset.asset_metadata or {}).get("needs_annotation")),
+                    nas_annotation_issue=(asset.asset_metadata or {}).get("nas_annotation_issue"),
                     created_at=asset.discovered_at or datetime.now(timezone.utc),
                 )
             )
@@ -713,6 +698,33 @@ class ProjectService:
             "status": assignment.status,
         }
 
+    @staticmethod
+    def _project_catalog_files(db: Session, project_id: uuid.UUID) -> Dict[uuid.UUID, DatasetFile]:
+        """Find materialized image files in the project pool and older run catalogs."""
+        json_file = DatasetFile.__table__.alias("prepared_json")
+        rows = db.execute(
+            select(DatasetFile)
+            .join(Dataset, Dataset.id == DatasetFile.dataset_id)
+            .where(
+                Dataset.project_id == project_id,
+                Dataset.catalog_state == "READY",
+                DatasetFile.category == "IMAGE",
+                select(json_file.c.id).where(
+                    json_file.c.dataset_id == DatasetFile.dataset_id,
+                    json_file.c.category == "JSON",
+                    json_file.c.normalized_path == func.regexp_replace(DatasetFile.normalized_path, r"\.[^.]+$", ".json"),
+                    json_file.c.file_state.not_in(["MISSING", "EXCLUDED"]),
+                ).exists(),
+            )
+            .order_by(DatasetFile.dataset_id.desc())
+        ).scalars()
+        files = {}
+        for file in rows:
+            asset_id = catalog_asset_id(file.basename)
+            if asset_id is not None:
+                files.setdefault(asset_id, file)
+        return files
+
     @classmethod
     def get_project_asset_eligibility(
         cls,
@@ -748,7 +760,7 @@ class ProjectService:
                 )
             )
 
-        all_matching_assets = db.execute(base_stmt).all()
+        all_matching_assets = db.execute(base_stmt.order_by(*nas_media_order(), Asset.discovered_at, Asset.id)).all()
         total_assets = len(all_matching_assets)
 
         # 2. Find assets that have already been assigned to active assignments
@@ -792,20 +804,47 @@ class ProjectService:
         eligible_ids = []
         completed_count = 0
         excluded_count = 0
+        pool_count = 0
+        assigned_pool_count = 0
 
-        curated_statuses = {
-            AssetStatus.COMPLETED,
-            AssetStatus.NAS_VERIFIED,
-            AssetStatus.READY_FOR_UPLOAD,
-            AssetStatus.STANDARDIZED,
-            AssetStatus.PROMOTED,
-        }
+        catalog_files = cls._project_catalog_files(db, project_id)
+        catalog_file_ids = [f.id for f in catalog_files.values() if f is not None]
+        blocked_file_ids: set[int] = set()
+        if catalog_file_ids:
+            from app.annotation.models import ActiveImageClaim
+            blocked_file_ids.update(
+                db.execute(
+                    select(ActiveImageClaim.file_id).where(ActiveImageClaim.file_id.in_(catalog_file_ids))
+                ).scalars().all()
+            )
+            blocked_file_ids.update(
+                db.execute(
+                    select(AssignmentItem.file_id).where(
+                        AssignmentItem.file_id.in_(catalog_file_ids),
+                        AssignmentItem.item_state == "VERIFIED_COMPLETE",
+                    )
+                ).scalars().all()
+            )
 
         for aid_val, st_val, _ in all_matching_assets:
+            catalog_file = catalog_files.get(aid_val)
+            if catalog_file is not None:
+                pool_count += 1
             if aid_val in assigned_asset_ids:
+                if catalog_file is not None:
+                    assigned_pool_count += 1
                 continue
-            if st_val in curated_statuses:
+            if (
+                catalog_file
+                and catalog_file.file_state == "ELIGIBLE"
+                and catalog_file.category == "IMAGE"
+                and (catalog_file.normalized_path == "images" or catalog_file.normalized_path.startswith("images/"))
+                and catalog_file.id not in blocked_file_ids
+            ):
                 eligible_ids.append(aid_val)
+            elif catalog_file and catalog_file.id in blocked_file_ids:
+                assigned_pool_count += 1
+                completed_count += 1
             elif st_val == AssetStatus.COMPLETED:
                 completed_count += 1
             else:
@@ -814,6 +853,8 @@ class ProjectService:
         return ProjectAssetEligibilitySummary(
             project_id=project_id,
             total_assets=total_assets,
+            pool_assets=pool_count,
+            assigned_pool_assets=assigned_pool_count,
             eligible_assets=len(eligible_ids),
             assigned_assets=len(assigned_asset_ids),
             completed_assets=completed_count,
@@ -829,278 +870,230 @@ class ProjectService:
         req: ProjectBatchCreateRequest,
         current_user_id: int,
     ) -> ProjectBatchCreateResponse:
-        """Atomically slices eligible assets into dynamic batches of size N and registers them."""
-        project = db.execute(select(Project).where(Project.id == project_id)).scalar_one_or_none()
+        """Allocate cataloged project files, with one storage dataset per assignment."""
+        from app.annotation.assignment_service import create_atomic_assignment
+
+        project = db.get(Project, project_id)
         if not project:
             raise ValueError(f"Project {project_id} not found")
-
-        if req.images_per_batch <= 0:
-            raise ValueError("Images per batch must be greater than 0")
-
-        # 1. Resolve Dataset for Project
-        dataset = None
-        if req.dataset_id:
-            dataset = db.execute(
-                select(Dataset).where(and_(Dataset.id == req.dataset_id, Dataset.project_id == project_id))
-            ).scalar_one_or_none()
-
-        if not dataset:
-            dataset = db.execute(
-                select(Dataset).where(Dataset.project_id == project_id).order_by(desc(Dataset.id))
-            ).scalars().first()
-
-        if not dataset:
-            # Fall back to dataset with matching name or create new
-            default_name = f"dataset_{project.project_code.lower()}_{uuid.uuid4().hex[:6]}"
-            dataset = Dataset(
-                project_id=project.id,
-                name=default_name,
-                title=f"{project.name} Annotation Dataset",
-                remote_name="nas_default",
-                remote_path=f"/data/datasets/{default_name}",
-                project_status="ACTIVE",
-                catalog_state="READY",
-            )
-            db.add(dataset)
-            db.flush()
-
-        # 2. Resolve Asset IDs to include
-        if req.select_all_matching:
-            eligibility = cls.get_project_asset_eligibility(
-                db, project_id, status_filter=req.status_filter, source_type=req.source_type, search=req.search
-            )
-            selected_uuids = eligibility.eligible_asset_ids
-        elif req.asset_ids:
-            selected_uuids = req.asset_ids
-        else:
-            raise ValueError("No assets selected for batching")
-
-        if not selected_uuids:
-            raise ValueError("Zero eligible assets found for batch creation")
-
-        # 3. Retrieve and validate candidate assets from DB (with row lock to prevent concurrent double-claim)
-        curated_statuses = (
-            AssetStatus.COMPLETED,
-            AssetStatus.NAS_VERIFIED,
-            AssetStatus.READY_FOR_UPLOAD,
-            AssetStatus.STANDARDIZED,
-            AssetStatus.PROMOTED,
-        )
-        assets_stmt = (
-            select(Asset)
-            .join(Job, Job.id == Asset.job_id)
-            .where(
-                and_(
-                    Job.project_id == project_id,
-                    Asset.id.in_(selected_uuids),
-                    Asset.status.in_(curated_statuses),
-                )
-            )
-            .order_by(Asset.discovered_at.asc())
-        )
-        try:
-            assets_stmt = assets_stmt.with_for_update(of=Asset, skip_locked=True)
-        except Exception:
-            pass
-        assets = db.execute(assets_stmt).scalars().all()
-
-        if not assets:
-            raise ValueError("None of the specified assets are in eligible curated status")
-
-        # 4. Strictly exclude any image already assigned (active, submitted, rejected, or completed)
-        from app.annotation.models import ActiveImageClaim
-
-        active_items_stmt = (
-            select(DatasetFile.basename)
-            .join(AssignmentItem, AssignmentItem.file_id == DatasetFile.id)
-            .join(Assignment, Assignment.id == AssignmentItem.assignment_id)
-            .where(
-                Assignment.dataset_id == dataset.id,
-                Assignment.status != "CANCELLED",
-            )
-        )
-        claimed_stmt = (
-            select(DatasetFile.basename)
-            .join(ActiveImageClaim, ActiveImageClaim.file_id == DatasetFile.id)
-            .where(DatasetFile.dataset_id == dataset.id)
-        )
-        active_stems = {
-            Path(bn).stem
-            for bn in (
-                list(db.execute(active_items_stmt).scalars().all())
-                + list(db.execute(claimed_stmt).scalars().all())
-            )
-            if bn
-        }
-
-        filtered_assets = [a for a in assets if str(a.id) not in active_stems]
-
-        if not filtered_assets:
-            raise ValueError("All selected assets are already assigned to annotators")
-
-        requested_total = req.max_images if req.max_images is not None else len(filtered_assets)
-        if requested_total <= 0:
-            raise ValueError("Total number of images must be a positive integer")
-        if req.images_per_batch > requested_total:
-            raise ValueError(
-                f"Batch size ({req.images_per_batch}) cannot exceed total images to assign ({requested_total})"
-            )
-        if len(filtered_assets) < requested_total:
-            raise ValueError(
-                f"Requested {requested_total} images, but only {len(filtered_assets)} unassigned images are available."
-            )
-
-        filtered_assets = filtered_assets[:requested_total]
-
-        total_assets = len(filtered_assets)
-        batch_size = req.images_per_batch
-        num_batches = math.ceil(total_assets / batch_size)
-
-        # 5. Require a valid active annotator
         if not req.annotator_user_id:
             raise ValueError("An annotator must be selected to assign batches.")
-        user = db.execute(
-            select(User).where(User.id == req.annotator_user_id, User.is_active.is_(True))
-        ).scalar_one_or_none()
-        if not user:
-            raise ValueError(f"Annotator user #{req.annotator_user_id} not found or inactive")
-        annotator_username = user.username
-        assignee_id = user.id
 
-        # 6. Create Batch Records & Slices
-        created_batches: List[BatchDistributionItem] = []
-        batch_prefix = req.batch_title_prefix.strip() or "Batch"
+        eligibility = cls.get_project_asset_eligibility(
+            db, project_id, status_filter=req.status_filter, source_type=req.source_type, search=req.search
+        )
+        selected_ids = eligibility.eligible_asset_ids
+        if not req.select_all_matching:
+            requested_ids = set(req.asset_ids or [])
+            if not requested_ids.issubset(selected_ids):
+                raise ValueError("Some selected images are no longer ready to assign. Refresh and select again.")
+            selected_ids = [asset_id for asset_id in selected_ids if asset_id in requested_ids]
 
-        # Find current highest batch index for naming continuity
-        existing_count = db.execute(
-            select(func.count(Assignment.id)).where(Assignment.dataset_id == dataset.id)
-        ).scalar() or 0
-
-        for b_idx in range(num_batches):
-            start_idx = b_idx * batch_size
-            end_idx = min(start_idx + batch_size, total_assets)
-            batch_assets = filtered_assets[start_idx:end_idx]
-            batch_num = existing_count + b_idx + 1
-            batch_title = f"{batch_prefix} {batch_num} ({len(batch_assets)} images)"
-
-            # Create Assignment (Batch)
-            assignment = Assignment(
-                dataset_id=dataset.id,
-                directory_scope="images",
-                scope_type="RECURSIVE",
-                annotator_id=assignee_id,
-                creator_id=current_user_id,
-                requested_count=len(batch_assets),
-                allocated_count=len(batch_assets),
-                batch_size=batch_size,
-                status="READY" if req.annotator_user_id else "DRAFT",
-                catalog_version="v1",
-                workspace_path=f"data/datasets/{dataset.name}/{annotator_username or 'unassigned'}/assignment_{batch_num}",
+        files = cls._project_catalog_files(db, project_id)
+        from app.annotation.models import ActiveImageClaim
+        candidate_file_ids = [
+            files[aid].id
+            for aid in selected_ids
+            if files.get(aid) is not None and files[aid].file_state == "ELIGIBLE"
+        ]
+        blocked_file_ids: set[int] = set()
+        if candidate_file_ids:
+            blocked_file_ids.update(
+                db.execute(
+                    select(ActiveImageClaim.file_id).where(ActiveImageClaim.file_id.in_(candidate_file_ids))
+                ).scalars().all()
             )
-            db.add(assignment)
-            db.flush()
-
-            # Reuse existing DatasetFiles (matching actual image extension) or create with real extension
-            for ord_idx, a in enumerate(batch_assets, start=1):
-                file = db.execute(
-                    select(DatasetFile).where(
-                        DatasetFile.dataset_id == dataset.id,
-                        DatasetFile.category == "IMAGE",
-                        DatasetFile.normalized_path.like(f"images/{a.id}.%"),
+            blocked_file_ids.update(
+                db.execute(
+                    select(AssignmentItem.file_id).where(
+                        AssignmentItem.file_id.in_(candidate_file_ids),
+                        AssignmentItem.item_state == "VERIFIED_COMPLETE",
                     )
-                ).scalar_one_or_none()
-                if file is None:
-                    ext = Path(str(a.nas_path)).suffix.lower() if a.nas_path else ".jpg"
-                    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
-                        ext = ".jpg"
-                    ds_img_dir = Path("/data/datasets") / dataset.name / "images"
-                    if ds_img_dir.is_dir():
-                        for cand in ds_img_dir.glob(f"{a.id}.*"):
-                            if cand.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
-                                ext = cand.suffix.lower()
-                                break
-                    clean_rel = f"images/{a.id}{ext}"
-                    file = DatasetFile(
-                        dataset_id=dataset.id,
-                        normalized_path=clean_rel,
-                        basename=f"{a.id}{ext}",
-                        extension=ext,
-                        category="IMAGE",
-                        catalog_version=dataset.current_catalog_version or "v1",
-                        file_state="ELIGIBLE",
-                        fingerprint=a.checksum_sha256,
-                    )
-                    db.add(file)
-                    db.flush()
+                ).scalars().all()
+            )
 
-                item = AssignmentItem(
-                    assignment_id=assignment.id,
-                    file_id=file.id,
-                    ordinal=ord_idx,
-                    item_state="PENDING",
+        by_dataset: Dict[int, List[int]] = {}
+        for asset_id in selected_ids:
+            file = files.get(asset_id)
+            if (
+                file is None
+                or file.file_state != "ELIGIBLE"
+                or file.category != "IMAGE"
+                or not (file.normalized_path == "images" or file.normalized_path.startswith("images/"))
+                or file.id in blocked_file_ids
+            ):
+                continue
+            if req.dataset_id is None or req.dataset_id == file.dataset_id:
+                by_dataset.setdefault(file.dataset_id, []).append(file.id)
+
+        available = sum(len(ids) for ids in by_dataset.values())
+        total = req.max_images if req.max_images is not None else available
+        if not total or total > available:
+            raise ValueError(f"Only {available} selected images are ready to assign.")
+        if req.images_per_batch > total:
+            raise ValueError("Batch size cannot exceed the total images to assign.")
+
+        user = db.get(User, req.annotator_user_id)
+        if not user or not user.is_active or user.role != "ANNOTATOR":
+            raise ValueError("The selected user must be an active annotator.")
+        prefix = req.batch_title_prefix.strip() or "Batch"
+        batch_size = req.images_per_batch
+        created_batches = []
+        remaining = total
+
+        # Consolidate across legacy per-run datasets into the project's shared pool dataset
+        # so that a single batch_size is never split by dataset boundaries.
+        selected_by_dataset: Dict[int, List[int]] = {}
+        remaining = total
+        for dataset_id, file_ids in by_dataset.items():
+            take = file_ids[:remaining]
+            if take:
+                selected_by_dataset[dataset_id] = take
+                remaining -= len(take)
+            if remaining == 0:
+                break
+
+        if len(selected_by_dataset) == 1:
+            target_dataset_id, consolidated_file_ids = next(iter(selected_by_dataset.items()))
+        else:
+            pool_name = f"project-{project_id}"
+            pool_dataset = db.execute(
+                select(Dataset).where(Dataset.name == pool_name)
+            ).scalar_one_or_none()
+            if pool_dataset is None:
+                pool_dataset = Dataset(
+                    name=pool_name,
+                    title=f"{project.name[:242]} Dataset Pool",
+                    remote_name="nas_default",
+                    remote_path=f"/data/datasets/{pool_name}",
+                    catalog_state="READY",
+                    current_catalog_version="pool_v1",
+                    project_status="ACTIVE",
+                    project_id=project_id,
                 )
-                db.add(item)
+                db.add(pool_dataset)
+                db.flush()
+            else:
+                if not pool_dataset.current_catalog_version:
+                    pool_dataset.current_catalog_version = "pool_v1"
+                if pool_dataset.catalog_state != "READY":
+                    pool_dataset.catalog_state = "READY"
 
-                if req.annotator_user_id:
-                    existing_claim = db.execute(
-                        select(ActiveImageClaim).where(ActiveImageClaim.file_id == file.id)
-                    ).scalar_one_or_none()
-                    if existing_claim is None:
-                        db.add(
-                            ActiveImageClaim(
-                                file_id=file.id,
-                                assignment_id=assignment.id,
-                                annotator_id=assignee_id,
-                                claim_generation=1,
-                            )
+            pool_root = Path(pool_dataset.remote_path or f"/data/datasets/{pool_name}")
+            (pool_root / "images").mkdir(parents=True, exist_ok=True)
+            catalog_ver = pool_dataset.current_catalog_version or "pool_v1"
+
+            existing_pool_files = {
+                df.normalized_path: df
+                for df in db.execute(
+                    select(DatasetFile).where(DatasetFile.dataset_id == pool_dataset.id)
+                ).scalars().all()
+            }
+
+            consolidated_file_ids: List[int] = []
+            for src_ds_id, src_fids in selected_by_dataset.items():
+                if src_ds_id == pool_dataset.id:
+                    consolidated_file_ids.extend(src_fids)
+                    continue
+                src_ds = db.get(Dataset, src_ds_id)
+                src_root = Path(src_ds.remote_path) if src_ds and src_ds.remote_path else None
+                src_files_map = {
+                    df.id: df
+                    for df in db.execute(
+                        select(DatasetFile).where(DatasetFile.id.in_(src_fids))
+                    ).scalars().all()
+                }
+                for fid in src_fids:
+                    src_f = src_files_map.get(fid)
+                    if not src_f:
+                        continue
+                    rel_img = src_f.normalized_path
+                    rel_json = str(Path(rel_img).with_suffix(".json"))
+
+                    if src_root is not None:
+                        src_img_path = src_root / rel_img
+                        dst_img_path = pool_root / rel_img
+                        dst_img_path.parent.mkdir(parents=True, exist_ok=True)
+                        if src_img_path.is_file() and not dst_img_path.exists():
+                            shutil.copy2(str(src_img_path), str(dst_img_path))
+
+                        src_json_path = src_root / rel_json
+                        dst_json_path = pool_root / rel_json
+                        if src_json_path.is_file() and not dst_json_path.exists():
+                            shutil.copy2(str(src_json_path), str(dst_json_path))
+
+                    pool_img = existing_pool_files.get(rel_img)
+                    if pool_img is None:
+                        pool_img = DatasetFile(
+                            dataset_id=pool_dataset.id,
+                            normalized_path=rel_img,
+                            basename=src_f.basename,
+                            extension=src_f.extension,
+                            category="IMAGE",
+                            size=src_f.size,
+                            remote_mtime=src_f.remote_mtime,
+                            fingerprint=src_f.fingerprint,
+                            catalog_version=catalog_ver,
+                            file_state="ELIGIBLE",
                         )
-                    file.file_state = "ASSIGNED"
+                        db.add(pool_img)
+                        db.flush()
+                        existing_pool_files[rel_img] = pool_img
 
-            if req.annotator_user_id:
-                from app.annotation.models import SyncJob
+                    if rel_json not in existing_pool_files:
+                        json_size = (pool_root / rel_json).stat().st_size if (pool_root / rel_json).is_file() else 0
+                        pool_json = DatasetFile(
+                            dataset_id=pool_dataset.id,
+                            normalized_path=rel_json,
+                            basename=Path(rel_json).name,
+                            extension=".json",
+                            category="JSON",
+                            size=json_size,
+                            catalog_version=catalog_ver,
+                            file_state="ELIGIBLE",
+                        )
+                        db.add(pool_json)
+                        existing_pool_files[rel_json] = pool_json
 
-                db.add(
-                    SyncJob(
-                        job_type="PREPARE_ASSIGNMENT",
-                        status="QUEUED",
-                        payload={
-                            "assignment_id": assignment.id,
-                            "dataset_id": dataset.id,
-                            "annotator_id": assignee_id,
-                            "file_count": len(batch_assets),
-                        },
-                        idempotency_key=f"prepare_assign_{assignment.id}",
-                    )
-                )
+                    src_f.file_state = "ASSIGNED"
+                    consolidated_file_ids.append(pool_img.id)
 
-            created_batches.append(
-                BatchDistributionItem(
-                    batch_index=batch_num,
-                    batch_title=batch_title,
-                    assignment_id=assignment.id,
-                    dataset_id=dataset.id,
-                    image_count=len(batch_assets),
-                    status=assignment.status,
-                    annotator_id=req.annotator_user_id,
-                    annotator_username=annotator_username,
-                )
+            target_dataset_id = pool_dataset.id
+
+        for offset in range(0, len(consolidated_file_ids), batch_size):
+            batch_files = consolidated_file_ids[offset:offset + batch_size]
+            assignment = create_atomic_assignment(
+                db, target_dataset_id, "images", "RECURSIVE",
+                user.id, current_user_id, len(batch_files),
+                batch_size=batch_size, selected_file_ids=batch_files, commit=False,
             )
+            batch_index = len(created_batches) + 1
+            created_batches.append(BatchDistributionItem(
+                batch_index=batch_index,
+                batch_title=f"{prefix} {batch_index} ({len(batch_files)} images)",
+                assignment_id=assignment.id,
+                dataset_id=target_dataset_id,
+                image_count=len(batch_files),
+                status=assignment.status,
+                annotator_id=user.id,
+                annotator_username=user.username,
+            ))
 
-        # Advance project status to ANNOTATION
         if project.status in ("DRAFT", "READY_FOR_ANNOTATION", "COLLECTION"):
             project.status = "ANNOTATION"
 
-        db.commit()
-
-        return ProjectBatchCreateResponse(
+        first_dataset = db.get(Dataset, created_batches[0].dataset_id)
+        response = ProjectBatchCreateResponse(
             project_id=project_id,
-            dataset_id=dataset.id,
-            dataset_name=dataset.name,
-            total_images_batched=total_assets,
+            dataset_id=first_dataset.id,
+            dataset_name=first_dataset.name,
+            total_images_batched=total,
             images_per_batch_requested=batch_size,
             total_batches_created=len(created_batches),
             batches=created_batches,
         )
+        db.commit()
+        return response
 
     @classmethod
     def create_project_job(
@@ -1167,6 +1160,11 @@ class ProjectService:
                 if adv_k not in job_config:
                     job_config[adv_k] = adv_v
 
+        if SourceType.NAS_SHARE in source_enums:
+            nas_config = job_config.get("nas_share") or {}
+            if nas_config.get("media_type", "mixed") not in ("images", "videos", "mixed"):
+                raise ValueError("NAS media type must be images or videos.")
+
         if "nas_path" not in job_config and project.nas_path:
             job_config["nas_path"] = project.nas_path
         if "storage_destination" not in job_config and project.storage_destination:
@@ -1212,9 +1210,16 @@ class ProjectService:
 
     @classmethod
     def list_project_jobs(cls, db: Session, project_id: uuid.UUID) -> List[ProjectJobSummary]:
+        from app.handoff.models import DatasetSource
+
         jobs = db.execute(
             select(Job).where(Job.project_id == project_id).order_by(desc(Job.created_at))
         ).scalars().all()
+        preparation_statuses = dict(db.execute(
+            select(DatasetSource.job_id, DatasetSource.preparation_status)
+            .join(Job, Job.id == DatasetSource.job_id)
+            .where(Job.project_id == project_id)
+        ).all())
         return [
             ProjectJobSummary(
                 id=j.id,
@@ -1222,6 +1227,7 @@ class ProjectService:
                 name=j.name,
                 query=j.query,
                 status=str(j.status),
+                preparation_status=preparation_statuses.get(j.id),
                 sources=j.sources or [],
                 target_count=j.target_count or 0,
                 total_discovered=j.discovered_count or 0,
@@ -1805,12 +1811,23 @@ class ProjectService:
 
     @classmethod
     def create_project_version(
-        cls, db: Session, project_id: uuid.UUID, req: Any
-    ) -> Any:
-        from app.project.models import DatasetVersion, Project
-        project = db.execute(select(Project).where(Project.id == project_id)).scalar_one_or_none()
+        cls, db: Session, project_id: uuid.UUID, req: DatasetVersionCreateRequest
+    ) -> DatasetVersion:
+        from app.project.export_engine import ExportEngine
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", req.version_tag):
+            raise ValueError("Use a version tag starting with a letter or number and containing only letters, numbers, dots, dashes, or underscores.")
+
+        project = db.execute(
+            select(Project).where(Project.id == project_id).with_for_update()
+        ).scalar_one_or_none()
         if not project:
             raise ValueError(f"Project {project_id} not found")
+        if db.scalar(select(DatasetVersion.id).where(
+            DatasetVersion.project_id == project.id,
+            DatasetVersion.version_tag == req.version_tag,
+        )) is not None:
+            raise ValueError(f"Version {req.version_tag} already exists for this project.")
 
         curated_statuses = (
             AssetStatus.COMPLETED,
@@ -1832,29 +1849,28 @@ class ProjectService:
             .where(and_(Dataset.project_id == project.id, AssignmentItem.item_state == "COMPLETED"))
         ).scalar() or 0
 
-        version_path = f"{project.nas_path or '/data/datasets'}/versions/{req.version_tag}"
+        export_res = ExportEngine.build_export(db, project_id, req.export_format, copy_to_nas=False)
+        archive = Path(export_res["zip_path"])
         manifest = {
+            **export_res,
             "project_name": project.name,
             "project_code": project.project_code,
-            "task_type": project.task_type,
             "version_tag": req.version_tag,
-            "export_format": req.export_format,
-            "total_images": total_imgs,
             "total_annotations": total_annos,
             "taxonomy": project.label_taxonomy or project.target_labels,
-            "storage_path": version_path,
+            "description": req.description,
+            "storage_path": str(archive),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        # Build actual physical export package
         try:
-            from app.project.export_engine import ExportEngine
-            export_res = ExportEngine.build_export(db, project_id, req.export_format)
-            if export_res:
-                manifest.update(export_res)
-                version_path = export_res.get("zip_path", version_path)
-        except Exception as exc:
-            logger.warning(f"Note: automatic export build: {exc}")
+            manifest = ExportEngine.publish_version(project, archive, manifest)
+        except Exception:
+            try:
+                archive.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove failed version archive %s", archive, exc_info=True)
+            raise
 
         dv = DatasetVersion(
             project_id=project.id,
@@ -1863,7 +1879,7 @@ class ProjectService:
             total_images=total_imgs,
             total_annotations=total_annos,
             export_format=req.export_format.upper(),
-            storage_path=version_path,
+            storage_path=str(archive),
             manifest=manifest,
         )
         db.add(dv)

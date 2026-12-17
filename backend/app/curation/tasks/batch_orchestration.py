@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
+from redis.exceptions import LockNotOwnedError, RedisError
 from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,7 @@ from app.core.config import get_settings
 from app.core.logging import bind_job_context, clear_job_context
 from app.core.redis_client import get_redis
 from app.curation.db.models.asset import Asset
-from app.curation.db.models.image_batch import ImageBatch
+from app.curation.db.models.image_batch import ImageBatch, NasTransferBatch
 from app.curation.db.models.job import Job
 from app.curation.db.models.job_source_task import JobSourceTask
 from app.curation.db.repositories.asset_repository import AssetRepository
@@ -36,6 +37,7 @@ from app.curation.domain.enums import (
     JobSourceTaskStatus,
     JobStatus,
     SourceType,
+    TransferStatus,
 )
 import app.curation.tasks.discovery_tasks
 import app.curation.tasks.ingest_tasks
@@ -479,11 +481,12 @@ class BatchOrchestrator:
                     a.status = AssetStatus.READY_FOR_UPLOAD
                 valid_assets.append(a)
 
-        # Ensure every accepted local asset has a SAM 3.1 JSON annotation before NAS offload
+        # Preserve NAS image sidecars for handoff, which handles missing labels after transfer.
         missing_ann_ids = [
             str(a.id)
             for a in valid_assets
-            if a.nas_path
+            if not (a.asset_metadata or {}).get("nas_image_import")
+            and a.nas_path
             and Path(a.nas_path).is_file()
             and (
                 not a.annotation_nas_path
@@ -553,13 +556,49 @@ class BatchOrchestrator:
         return manifest_path
 
 
-@celery_app.task(name="app.tasks.batch_orchestration.process_active_batch", bind=True)
+@celery_app.task(
+    name="app.tasks.batch_orchestration.process_active_batch",
+    bind=True,
+    max_retries=None,
+)
 def process_active_batch(self, job_id: str):
-    """Main Celery entrypoint for orchestrating a single batch from candidates to manifest."""
+    """Process one active batch at a time for each job."""
     job_uuid = uuid.UUID(job_id)
     bind_job_context(job_id)
 
+    try:
+        lock = get_redis().lock(
+            f"job:{job_uuid}:process_active_batch",
+            timeout=get_settings().celery_task_time_limit_s + 60,
+        )
+        try:
+            acquired = lock.acquire(blocking=False)
+        except RedisError as exc:
+            raise self.retry(exc=exc, countdown=10, queue="batch_processing")
+        if not acquired:
+            # A new event can arrive after the current pass has counted its assets.
+            raise self.retry(countdown=10, queue="batch_processing")
+
+        try:
+            return _process_active_batch(job_uuid)
+        finally:
+            try:
+                lock.release()
+            except LockNotOwnedError:
+                logger.warning("Batch processing lock expired for job %s", job_uuid)
+            except RedisError:
+                logger.exception("Could not release batch processing lock for job %s", job_uuid)
+    finally:
+        clear_job_context()
+
+
+def _process_active_batch(job_uuid: uuid.UUID) -> dict:
+    job_id = str(job_uuid)
     with session_scope() as db:
+        status = db.scalar(select(Job.status).where(Job.id == job_uuid))
+        if status not in (JobStatus.DISCOVERING, JobStatus.RUNNING):
+            return {"job_id": job_id, "status": "skipped", "reason": "job_not_running"}
+
         from app.curation.services.job_counters import reconcile
         reconcile(db, job_uuid)
         db.commit()
@@ -568,7 +607,6 @@ def process_active_batch(self, job_id: str):
         active_batch = orchestrator.get_or_create_active_batch()
         if active_batch is None:
             logger.info(f"[BATCH ORCHESTRATION] Job {job_id} has fulfilled all batches or reached target.")
-            clear_job_context()
             from app.curation.tasks.orchestration_tasks import evaluate_job_completion
             evaluate_job_completion.delay(job_id)
             return {"job_id": job_id, "status": "completed"}
@@ -774,7 +812,6 @@ def process_active_batch(self, job_id: str):
         from app.curation.tasks.orchestration_tasks import evaluate_job_completion
         evaluate_job_completion.delay(job_id)
 
-    clear_job_context()
     return {"job_id": job_id, "batch_id": str(batch_id), "progress": progress}
 
 
